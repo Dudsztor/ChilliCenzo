@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# dane uzytkownikow - nigdy do repozytorium
+magazyn/
+*.db
+*.sqlite3
+
+# zbior testowy (duze pliki, nagrania z wizerunkiem osob)
+chillicenzo/pomiary/dane/
+
+# modele ML
+modele/
+*.pt
+*.onnx
+
+# paczki instalacyjne
+build/
+dist/
+*.spec
+
+# edytory
+.idea/
+.vscode/

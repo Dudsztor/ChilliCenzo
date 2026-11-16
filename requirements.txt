@@ -1,0 +1,2 @@
+# zaleznosci aplikacji; FFmpeg (ffmpeg + ffprobe) instalujemy osobno i dodajemy do PATH
+PySide6>=6.6

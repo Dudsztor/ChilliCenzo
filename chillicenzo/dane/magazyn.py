@@ -1,55 +1,29 @@
 # obsluga magazynu z filmami
+# UWAGA: na razie lista w pliku json i filmy bez szyfrowania,
+# w Etapie 1 zamieniamy to na baze SQLite i szyfrowanie AES-256
 
 import json
+import os
 import shutil
-import subprocess
 import uuid
 from datetime import datetime
 from pathlib import Path
+
+from chillicenzo.potoki.ffmpeg import BladFilmu, odczytaj_film
 
 # wymagania z DIW
 DOZWOLONE_ROZSZERZENIA = [".mp4", ".mov"]
 DOZWOLONE_KODEKI = {"h264": "H.264", "hevc": "H.265"}  # nazwa z ffprobe -> ladna nazwa
 MAKS_DLUGOSC_SEKUNDY = 1800
 
-# folder magazyn obok programu
-FOLDER_MAGAZYNU = Path(__file__).parent / "magazyn"
+# folder magazyn w glownym folderze projektu (dwa poziomy wyzej niz ten plik)
+FOLDER_MAGAZYNU = Path(__file__).parent.parent.parent / "magazyn"
+NAZWA_LISTY = "filmy.json"
 
 
-# wlasny blad, jak film sie nie nadaje
-class BladFilmu(Exception):
+# wlasny blad, jak cos jest nie tak z magazynem (np. zepsuta lista albo brak miejsca)
+class BladMagazynu(Exception):
     pass
-
-
-# odczytanie informacji o filmie
-def odczytaj_film(sciezka):
-    # pytamy ffprobe o kodek, rozdzielczosc i dlugosc
-    wynik = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=codec_name,width,height:format=duration",
-         "-of", "json", str(sciezka)],
-        capture_output=True, text=True,
-    )
-
-    # ffprobe sie wywalil = plik to nie film albo jest uszkodzony
-    if wynik.returncode != 0:
-        raise BladFilmu("Nie udało się odczytać pliku. Może to nie jest film?")
-
-    # ffprobe zwraca jsona, zamieniamy go na slownik
-    dane = json.loads(wynik.stdout)
-
-    # brak sciezki wideo = np. sam dzwiek
-    if not dane.get("streams"):
-        raise BladFilmu("Plik nie zawiera obrazu.")
-
-    # bierzemy tylko to co nas interesuje
-    obraz = dane["streams"][0]
-    return {
-        "kodek": obraz["codec_name"],
-        "szerokosc": obraz["width"],
-        "wysokosc": obraz["height"],
-        "dlugosc": float(dane["format"]["duration"]),
-    }
 
 
 # sprawdzenie czy film spelnia wymagania
@@ -75,19 +49,34 @@ def sprawdz_film(sciezka):
 
 # wczytanie listy filmow z pliku
 def wczytaj_liste(folder=FOLDER_MAGAZYNU):
-    plik = Path(folder) / "filmy.json"
+    plik = Path(folder) / NAZWA_LISTY
 
     # jak nie ma pliku to nie ma jeszcze filmow
     if not plik.exists():
         return []
-    return json.loads(plik.read_text(encoding="utf-8"))
+
+    # jak plik jest zepsuty to zglaszamy blad, zeby go potem nie nadpisac i nie stracic listy
+    try:
+        filmy = json.loads(plik.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as blad:
+        raise BladMagazynu(f"Lista filmów ({plik}) jest uszkodzona: {blad}")
+
+    # w pliku musi byc lista
+    if not isinstance(filmy, list):
+        raise BladMagazynu(f"Lista filmów ({plik}) ma zły format.")
+    return filmy
 
 
 # zapisanie listy filmow do pliku
 def zapisz_liste(filmy, folder=FOLDER_MAGAZYNU):
-    plik = Path(folder) / "filmy.json"
+    plik = Path(folder) / NAZWA_LISTY
+    tymczasowy = Path(folder) / (NAZWA_LISTY + ".tmp")
+
+    # najpierw zapisujemy do pliku tymczasowego, a potem podmieniamy
+    # dzieki temu jak program sie wywali w trakcie zapisu, to stara lista zostaje cala
     # ensure_ascii=False zeby polskie znaki byly normalne w pliku
-    plik.write_text(json.dumps(filmy, ensure_ascii=False, indent=2), encoding="utf-8")
+    tymczasowy.write_text(json.dumps(filmy, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tymczasowy, plik)
 
 
 # wgrywanie filmu
@@ -98,14 +87,20 @@ def wgraj_film(sciezka, folder=FOLDER_MAGAZYNU):
     # najpierw sprawdzamy czy film jest ok
     info = sprawdz_film(sciezka)
 
-    # tworzymy folder jak go nie ma
-    folder.mkdir(parents=True, exist_ok=True)
+    # i czy lista nie jest zepsuta, zanim cokolwiek skopiujemy
+    filmy = wczytaj_liste(folder)
 
     # losowa nazwa, zeby dwa filmy o tej samej nazwie sie nie nadpisaly
     nowa_nazwa = uuid.uuid4().hex + sciezka.suffix.lower()
 
     # kopiujemy film do magazynu (oryginal zostaje tam gdzie byl)
-    shutil.copy(sciezka, folder / nowa_nazwa)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)  # tworzymy folder jak go nie ma
+        shutil.copy(sciezka, folder / nowa_nazwa)
+    except OSError as blad:
+        # np. brak miejsca na dysku, usuwamy niedokonczona kopie
+        (folder / nowa_nazwa).unlink(missing_ok=True)
+        raise BladMagazynu(f"Nie udało się skopiować filmu: {blad}")
 
     # dane filmu ktore zapisujemy na liscie
     film = {
@@ -118,7 +113,6 @@ def wgraj_film(sciezka, folder=FOLDER_MAGAZYNU):
     }
 
     # dopisujemy film do listy i zapisujemy
-    filmy = wczytaj_liste(folder)
     filmy.append(film)
     zapisz_liste(filmy, folder)
     return film
@@ -128,9 +122,14 @@ def wgraj_film(sciezka, folder=FOLDER_MAGAZYNU):
 def usun_film(nazwa_pliku, folder=FOLDER_MAGAZYNU):
     folder = Path(folder)
 
-    # usuwamy plik z dysku
-    (folder / nazwa_pliku).unlink(missing_ok=True)
-
+    # najpierw wczytujemy liste, jak jest zepsuta to nic nie usuwamy
     # zostawiamy na liscie wszystkie filmy oprocz usunietego
     filmy = [f for f in wczytaj_liste(folder) if f["plik"] != nazwa_pliku]
+
+    # usuwamy plik z dysku
+    try:
+        (folder / nazwa_pliku).unlink(missing_ok=True)
+    except OSError as blad:
+        raise BladMagazynu(f"Nie udało się usunąć pliku: {blad}")
+
     zapisz_liste(filmy, folder)
