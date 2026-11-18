@@ -9,6 +9,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
+from chillicenzo.kontrakty import STATUS_OCZEKUJE
 from chillicenzo.potoki.ffmpeg import BladFilmu, odczytaj_film
 
 # wymagania z DIW
@@ -109,6 +110,7 @@ def wgraj_film(sciezka, folder=FOLDER_MAGAZYNU):
         "dlugosc": round(info["dlugosc"]),
         "rozdzielczosc": f"{info['szerokosc']}x{info['wysokosc']}",
         "kodek": DOZWOLONE_KODEKI[info["kodek"]],
+        "status": STATUS_OCZEKUJE,  # nowy film czeka na przetworzenie
         "dodano": datetime.now().strftime("%Y-%m-%d %H:%M"),
     }
 

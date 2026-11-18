@@ -26,3 +26,6 @@ dist/
 # edytory
 .idea/
 .vscode/
+
+# materialy dla zespolu generowane poza repozytorium
+podzial_prac.pdf

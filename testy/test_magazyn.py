@@ -16,6 +16,7 @@ def test_wgraj_i_usun(film_h264, tmp_path):
     film = magazyn.wgraj_film(film_h264, folder)
     assert (folder / film["plik"]).exists()
     assert film["kodek"] == "H.264"
+    assert film["status"] == "OCZEKUJE"
     assert magazyn.wczytaj_liste(folder) == [film]
 
     magazyn.usun_film(film["plik"], folder)
