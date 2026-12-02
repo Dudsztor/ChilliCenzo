@@ -304,3 +304,27 @@ def test_producent_rtsp_url(tmp_path):
     finally:
         feeder.kill()
         feeder.wait(timeout=5)
+
+
+# regresja: dluzszy film HD (250 klatek >> LICZBA_MIEJSC=32) z rubberband nie zakleszcza kodera ani SHM
+def test_dlugi_hd_bez_zakleszczenia(tmp_path):
+    wejscie = tmp_path / "wej_hd.mp4"
+    subprocess.run([
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=25:duration=10",
+        "-f", "lavfi", "-i", "sine=f=440:duration=10",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", str(wejscie),
+    ], check=True)
+    wyjscie = tmp_path / "wyj_hd.mp4"
+
+    wynik = uruchom.przetworz_film(wejscie, wyjscie, UstawieniaZadania(), chunk_s=3.0, opoznienie_s=6.0)
+    assert 248 <= wynik["klatki"] <= 252
+    assert wynik["wyciszenia"] == 1
+    probki = czytaj_dzwiek(wyjscie, 16000)
+
+    def dominujaca_hz(t0, t1):
+        frag = probki[int(t0 * 16000):int(t1 * 16000)]
+        return float(np.argmax(np.abs(np.fft.rfft(frag))) * 16000 / len(frag))
+
+    assert abs(dominujaca_hz(0.25, 0.45) - 1000) < 30
+    assert abs(dominujaca_hz(6.0, 8.0) - 554) < 20

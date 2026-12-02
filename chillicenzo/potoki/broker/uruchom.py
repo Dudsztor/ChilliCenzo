@@ -271,23 +271,11 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
             procesy.uruchom("mowa", polecenie_mowy, cwd=FOLDER_PROJEKTU, env=srodowisko)
             czekaj_na_rure(rura_audio, procesy)
 
-        # 4. koder: surowe klatki z wyjscia (+ opcjonalnie live audio z mowy w trybie z_mowa)
-        if z_mowa:
-            kolejka_wideo = max(128, int((opoznienie_s + 3) * fps))
-            koder = [
-                "ffmpeg", "-y", "-v", "error",
-                "-analyzeduration", "0", "-probesize", "32",
-                "-thread_queue_size", str(kolejka_wideo),
-                "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{szer}x{wys}",
-                "-r", f"{fps:.3f}", "-i", "pipe:0",
-                "-analyzeduration", "0", "-probesize", "32",
-                "-thread_queue_size", "1024",
-                "-f", "f32le", "-ar", "16000", "-ac", "1", "-i", rura_audio,
-                "-map", "0:v:0", "-map", "1:a:0",
-            ]
-        else:
-            koder = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p",
-                     "-s", f"{szer}x{wys}", "-r", f"{fps:.3f}", "-i", "pipe:0", "-map", "0:v:0"]
+        # 4. koder: surowe klatki z wyjscia; przy z_mowa koder koduje obraz do Matroski, a osobny
+        #    muxer laczy go bez przekodowania (-c:v copy) z live audio z rury mowy — dzieki temu
+        #    wyjscie nigdy nie blokuje sie w oczekiwaniu na pierwszy kawalek z Whispera
+        koder = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p",
+                 "-s", f"{szer}x{wys}", "-r", f"{fps:.3f}", "-i", "pipe:0", "-map", "0:v:0"]
         if ustawienia.rozdzielczosc_wyjscia is not None:
             koder += ["-vf", f"scale={ustawienia.rozdzielczosc_wyjscia[0]}:{ustawienia.rozdzielczosc_wyjscia[1]}"]
             koder += ffmpeg.opcje_kodera(*ustawienia.rozdzielczosc_wyjscia)
@@ -295,15 +283,65 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
             koder += ffmpeg.opcje_kodera(szer, wys)
         koder += ["-pix_fmt", "yuv420p"]
         if z_mowa:
-            koder += [*ffmpeg.KODEK_AUDIO]
+            koder += ["-f", "matroska", "pipe:1"]
+            proces_kodera = procesy.uruchom("koder", koder, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            muxer = [
+                "ffmpeg", "-y", "-v", "error",
+                "-thread_queue_size", "1024",
+                "-f", "matroska", "-i", "pipe:0",
+                "-analyzeduration", "0", "-probesize", "32",
+                "-thread_queue_size", "1024",
+                "-f", "f32le", "-ar", "16000", "-ac", "1", "-i", rura_audio,
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "copy",
+                *ffmpeg.KODEK_AUDIO,
+            ]
             if dlugosc is not None:
-                koder += ["-t", f"{dlugosc:.3f}"]
-            koder += opcje_wyjscia
-        elif plik_obrazu is not None:
-            koder += [str(plik_obrazu)]
+                muxer += ["-t", f"{dlugosc:.3f}"]
+            muxer += opcje_wyjscia
+            proces_muxera = procesy.uruchom("muxer", muxer, stdin=subprocess.PIPE)
+
+            kolejka_wideo = queue.Queue()
+
+            def czytaj_wideo():
+                try:
+                    while True:
+                        dane = proces_kodera.stdout.read(65536)
+                        if not dane:
+                            break
+                        kolejka_wideo.put(dane)
+                except OSError:
+                    pass
+                finally:
+                    kolejka_wideo.put(None)
+                    try:
+                        proces_kodera.stdout.close()
+                    except OSError:
+                        pass
+
+            def pisz_wideo():
+                try:
+                    while True:
+                        dane = kolejka_wideo.get()
+                        if dane is None:
+                            break
+                        proces_muxera.stdin.write(dane)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        proces_muxera.stdin.close()
+                    except OSError:
+                        pass
+
+            threading.Thread(target=czytaj_wideo, name="broker-wideo-czytaj", daemon=True).start()
+            threading.Thread(target=pisz_wideo, name="broker-wideo-pisz", daemon=True).start()
         else:
-            koder += opcje_wyjscia
-        proces_kodera = procesy.uruchom("koder", koder, stdin=subprocess.PIPE)
+            if plik_obrazu is not None:
+                koder += [str(plik_obrazu)]
+            else:
+                koder += opcje_wyjscia
+            proces_kodera = procesy.uruchom("koder", koder, stdin=subprocess.PIPE)
 
         # 5. wyjscie pisze prosto do kodera
         procesy.uruchom("wyjscie", [program("wyjscie"), "--id", id_zadania], stdout=proces_kodera.stdin)

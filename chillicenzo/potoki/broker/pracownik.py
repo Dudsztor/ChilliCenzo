@@ -271,9 +271,11 @@ class Mowa:
     def _uruchom_rubberband(self):
         polecenie = [
             "ffmpeg", "-y", "-v", "error",
+            "-analyzeduration", "0", "-probesize", "32",
             "-f", "f32le", "-ar", str(self.glos.CZESTOTLIWOSC), "-ac", "1", "-i", "pipe:0",
             "-af", f"rubberband=pitch={2 ** (self.poltony / 12):.5f}",
-            "-f", "f32le", "-ar", str(self.glos.CZESTOTLIWOSC), "-ac", "1", "pipe:1",
+            "-f", "f32le", "-ar", str(self.glos.CZESTOTLIWOSC), "-ac", "1",
+            "-flush_packets", "1", "pipe:1",
         ]
         bez_okna = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         self._proc_rb = subprocess.Popen(
@@ -357,6 +359,7 @@ class Mowa:
                 if probki is None or self.anulowano:
                     break
                 self._proc_rb.stdin.write(probki.tobytes())
+                self._proc_rb.stdin.flush()
             if self._proc_rb.stdin:
                 self._proc_rb.stdin.close()
         except OSError as blad:
