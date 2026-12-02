@@ -10,14 +10,13 @@ import pytest
 from PySide6.QtWidgets import QApplication, QDialog
 
 from chillicenzo.atrapy import AtrapaUwierzytelniania
-from chillicenzo.dane import magazyn
+from chillicenzo.dane import magazyn, reporterzy
 from chillicenzo.gui import zakladka_zadania
 from chillicenzo.gui.okno_glowne import OknoGlowne, zakladki_dla_roli
 from chillicenzo.gui.okno_logowania import OknoLogowania
-from chillicenzo.kontrakty import (
-    ROLA_ADMIN, ROLA_OPERATOR, ROLA_ZATWIERDZAJACY, Uzytkownik,
-)
+from chillicenzo.kontrakty import ROLA_ADMIN, ROLA_ARCHIWUM, Uzytkownik
 from chillicenzo.potoki.ffmpeg import BladFilmu
+from conftest import jest_ffmpeg, zrob_film
 
 
 # jedna aplikacja Qt na wszystkie testy
@@ -26,22 +25,29 @@ def app():
     return QApplication.instance() or QApplication([])
 
 
+# retencja i ustawienia nigdy nie moga dotknac prawdziwego folderu magazyn
+@pytest.fixture(autouse=True)
+def bez_prawdziwej_retencji(monkeypatch):
+    monkeypatch.setattr(magazyn, "usun_stare", lambda: 0)
+    monkeypatch.setattr(magazyn, "wczytaj_retencje", lambda: magazyn.DOMYSLNA_RETENCJA)
+
+
 # zeby testy nie czytaly prawdziwego folderu magazyn
 @pytest.fixture
 def pusty_magazyn(monkeypatch):
     monkeypatch.setattr(magazyn, "wczytaj_liste", lambda: [])
+    monkeypatch.setattr(reporterzy, "wczytaj_reporterow", lambda: [])
 
 
 # ---------- zakladki ----------
 
-# akceptuje tylko zatwierdzajacy, retencje ustawia tylko admin
+# admin widzi wszystkie zakladki, konto "archiwum" tylko archiwum
 def test_zakladki_dla_roli():
-    assert "Do akceptacji" in zakladki_dla_roli(ROLA_ZATWIERDZAJACY)
-    assert "Do akceptacji" not in zakladki_dla_roli(ROLA_OPERATOR)
-    assert "Do akceptacji" not in zakladki_dla_roli(ROLA_ADMIN)
-    assert "Ustawienia i retencja" in zakladki_dla_roli(ROLA_ADMIN)
-    assert "Ustawienia i retencja" not in zakladki_dla_roli(ROLA_OPERATOR)
-    assert "Nowe zadanie" in zakladki_dla_roli(ROLA_OPERATOR)
+    assert zakladki_dla_roli(ROLA_ADMIN) == [
+        "Zadania", "Nowe zadanie", "Do akceptacji", "Zaakceptowane", "Archiwum", "Reporterzy", "Statystyki",
+        "Ustawienia i retencja",
+    ]
+    assert zakladki_dla_roli(ROLA_ARCHIWUM) == ["Archiwum"]
     assert zakladki_dla_roli("NIEZNANA") == []
 
 
@@ -50,20 +56,119 @@ def nazwy_zakladek(okno):
     return [okno.zakladki.tabText(i) for i in range(okno.zakladki.count())]
 
 
-# kazda rola widzi w oknie dokladnie swoje zakladki
-def test_okno_pokazuje_zakladki_roli(app, pusty_magazyn):
-    for rola in [ROLA_OPERATOR, ROLA_ZATWIERDZAJACY, ROLA_ADMIN]:
-        okno = OknoGlowne(Uzytkownik("1", "test", rola))
-        assert nazwy_zakladek(okno) == zakladki_dla_roli(rola)
+# admin widzi w oknie swoje zakladki i przyciski wgrywania
+def test_okno_admina(app, pusty_magazyn):
+    okno = OknoGlowne(Uzytkownik("1", "admin", ROLA_ADMIN))
+    assert nazwy_zakladek(okno) == zakladki_dla_roli(ROLA_ADMIN)
+    assert not okno.zakladka_zadania.przycisk_wgraj.isHidden()
+    assert okno.zakladka_nowe_zadanie is not None
 
 
-# przyciski wgrywania widzi tylko operator
-def test_przyciski_tylko_dla_operatora(app, pusty_magazyn):
-    operator = OknoGlowne(Uzytkownik("1", "op", ROLA_OPERATOR))
-    zatwierdzajacy = OknoGlowne(Uzytkownik("2", "zat", ROLA_ZATWIERDZAJACY))
-    assert not operator.zakladka_zadania.przycisk_wgraj.isHidden()
-    assert zatwierdzajacy.zakladka_zadania.przycisk_wgraj.isHidden()
+# archiwum pokazuje wszystkie oryginaly z magazynu, a "Do akceptacji" nie ma juz przelacznika na oryginal
+def test_archiwum(app, monkeypatch):
+    from chillicenzo.gui.zakladka_archiwum import ZakladkaArchiwum
+    from chillicenzo.gui.zakladka_do_akceptacji import ZakladkaDoAkceptacji
+    filmy = [
+        {"nazwa": "a.mp4", "plik": "1.mp4", "dlugosc": 65, "rozdzielczosc": "1920x1080", "kodek": "H.264",
+         "status": "OCZEKUJE", "dodano": "2026-12-01 10:00"},
+        {"nazwa": "b.mp4", "plik": "2.mp4", "dlugosc": 5, "rozdzielczosc": "3840x2160", "kodek": "H.265",
+         "status": "DO_AKCEPTACJI", "dodano": "2026-12-01 11:00", "wynik": "3.mp4"},
+    ]
+    monkeypatch.setattr(magazyn, "wczytaj_liste", lambda: filmy)
+    archiwum = ZakladkaArchiwum()
+    assert archiwum.tabela.rowCount() == 2
+    assert archiwum.tabela.item(0, 0).text() == "a.mp4"
+    assert archiwum.tabela.item(0, 2).text() == "1:05"
+    assert not hasattr(ZakladkaDoAkceptacji(Uzytkownik("1", "admin", ROLA_ADMIN)), "pole_oryginal")
 
+
+# oryginaly odtwarza tylko konto "archiwum", admin widzi sama liste
+def test_archiwum_tylko_konto_archiwum(app, pusty_magazyn):
+    admin = OknoGlowne(Uzytkownik("1", "admin", ROLA_ADMIN))
+    archiwum_admina = admin.zakladki.widget(nazwy_zakladek(admin).index("Archiwum"))
+    assert archiwum_admina.odtwarzacz is None
+
+    konto = OknoGlowne(Uzytkownik("2", "archiwum", ROLA_ARCHIWUM))
+    assert nazwy_zakladek(konto) == ["Archiwum"]
+    assert konto.zakladki.widget(0).odtwarzacz is not None
+
+
+# film po retencji: w archiwum "usuniety", w "Nowe zadanie" nie da sie go wybrac
+def test_oryginal_po_retencji(app, monkeypatch):
+    from chillicenzo.gui.zakladka_archiwum import ZakladkaArchiwum
+    filmy = [{"nazwa": "a.mp4", "plik": "1.mp4", "dlugosc": 5, "rozdzielczosc": "320x240", "kodek": "H.264",
+              "status": "OCZEKUJE", "dodano": "2026-12-01 10:00", "oryginal_usuniety": True}]
+    monkeypatch.setattr(magazyn, "wczytaj_liste", lambda: filmy)
+    monkeypatch.setattr(reporterzy, "wczytaj_reporterow", lambda: [])
+    archiwum = ZakladkaArchiwum(True)
+    assert archiwum.tabela.item(0, 6).text() == "usunięty (retencja)"
+    okno = OknoGlowne(Uzytkownik("1", "admin", ROLA_ADMIN))
+    assert okno.zakladka_nowe_zadanie.filmy == []
+
+
+# zaakceptowane filmy maja swoja zakladke
+def test_zaakceptowane(app, monkeypatch):
+    from chillicenzo.gui.zakladka_zaakceptowane import ZakladkaZaakceptowane
+    filmy = [
+        {"nazwa": "a.mp4", "plik": "1.mp4", "status": "ZAAKCEPTOWANY", "dodano": "dzis", "wynik": "w1.mp4",
+         "rozdzielczosc": "320x240", "usuniete_slowa": 3, "decyzja": "admin"},
+        {"nazwa": "b.mp4", "plik": "2.mp4", "status": "DO_AKCEPTACJI", "dodano": "dzis", "wynik": "w2.mp4",
+         "rozdzielczosc": "320x240"},
+    ]
+    monkeypatch.setattr(magazyn, "wczytaj_liste", lambda: filmy)
+    zakladka = ZakladkaZaakceptowane()
+    assert [f["nazwa"] for f in zakladka.filmy] == ["a.mp4"]
+    assert "słów: 3" in zakladka.napis_info.text()
+    assert zakladka.przycisk_zapisz.isEnabled()
+
+
+# statystyki licza slowa, wydajnosc i dane
+def test_zakladka_statystyki(app, monkeypatch):
+    from chillicenzo.gui.zakladka_statystyki import ZakladkaStatystyki
+    filmy = [{"nazwa": "a.mp4", "plik": "1.mp4", "status": "ZAAKCEPTOWANY", "wynik": "w.mp4", "dlugosc": 60,
+              "czas_przetwarzania_dokladny": 30.0, "usuniete_slowa": 7, "klatki": 1800,
+              "rozmiar": 10 * 1024 * 1024, "rozmiar_wyniku": 5 * 1024 * 1024}]
+    monkeypatch.setattr(magazyn, "wczytaj_liste", lambda: filmy)
+    zakladka = ZakladkaStatystyki()
+    assert zakladka.napisy["usuniete_slowa"].text() == "7"
+    assert zakladka.napisy["szybkosc"].text() == "2.00×"
+    assert zakladka.napisy["klatki_na_sekunde"].text() == "60.0 kl/s"
+    assert zakladka.napisy["bajty_wejscia"].text() == "10.0 MB"
+    assert zakladka.tabela.rowCount() == 1
+
+
+# retencja w formularzu: jednostki i granice
+def test_zakladka_ustawienia(app, monkeypatch):
+    from chillicenzo.gui import zakladka_ustawienia
+    assert zakladka_ustawienia.na_jednostke(7 * 24 * 3600) == (7, 3)
+    assert zakladka_ustawienia.na_jednostke(90) == (90, 0)
+    assert zakladka_ustawienia.opis_czasu(3725) == "1 h 2 min 5 s"
+    zapisane = []
+    monkeypatch.setattr(magazyn, "zapisz_retencje", zapisane.append)
+    zakladka = zakladka_ustawienia.ZakladkaUstawienia()
+    assert zakladka.sekundy() == 7 * 24 * 3600
+    # 8 dni to za duzo, nic nie zapisujemy
+    monkeypatch.setattr(zakladka_ustawienia.QMessageBox, "warning", lambda *args: None)
+    zakladka.pole_liczba.setValue(8)
+    zakladka.zapisz()
+    assert zapisane == []
+    zakladka.pole_liczba.setValue(2)
+    zakladka.zapisz()
+    assert zapisane == [2 * 24 * 3600]
+
+
+
+# odtwarzacz w "Do akceptacji" gra na obecnych domyslnych glosnikach Windows,
+# a nie na tych, ktore byly domyslne przy starcie programu
+def test_dzwiek_na_domyslne_glosniki(app, monkeypatch):
+    from PySide6.QtMultimedia import QAudioDevice, QMediaDevices
+    from chillicenzo.gui import zakladka_do_akceptacji
+    monkeypatch.setattr(magazyn, "wczytaj_liste", lambda: [])
+    zakladka = zakladka_do_akceptacji.ZakladkaDoAkceptacji(Uzytkownik("1", "admin", ROLA_ADMIN))
+    odtwarzacz = zakladka.odtwarzacz
+    odtwarzacz.dzwiek.setDevice(QAudioDevice())  # jak urzadzenie, ktorego juz nie ma
+    odtwarzacz.ustaw_glosniki()
+    assert odtwarzacz.dzwiek.device() == QMediaDevices.defaultAudioOutput()
 
 # ---------- logowanie ----------
 
@@ -90,6 +195,18 @@ def test_zly_kod(app):
     assert okno.uzytkownik is None
     assert okno.etykieta_bledu.text() != ""
     assert okno.pole_kod.text() == ""  # kod wyczyszczony
+
+
+# sa tylko konta admin i archiwum (z dowolnym haslem)
+def test_tylko_admin_i_archiwum(app):
+    okno = OknoLogowania(AtrapaUwierzytelniania())
+    zaloguj(okno, "operator", "haslo", "000000")
+    assert okno.uzytkownik is None
+    assert "Nie ma takiego konta" in okno.etykieta_bledu.text()
+
+    okno = OknoLogowania(AtrapaUwierzytelniania())
+    zaloguj(okno, "archiwum", "cokolwiek", "000000")
+    assert okno.uzytkownik.rola == ROLA_ARCHIWUM
 
 
 # puste pola = blad bez pytania uwierzytelniania
@@ -119,7 +236,7 @@ def test_wgrywanie_w_watku(app, pusty_magazyn, monkeypatch):
     monkeypatch.setattr(zakladka_zadania.QFileDialog, "getOpenFileName",
                         lambda *args: ("film.mp4", ""))
 
-    okno = OknoGlowne(Uzytkownik("1", "op", ROLA_OPERATOR))
+    okno = OknoGlowne(Uzytkownik("1", "admin", ROLA_ADMIN))
     zakladka = okno.zakladka_zadania
     zakladka.wgraj()
 
@@ -149,3 +266,63 @@ def test_blad_w_watku(app, monkeypatch):
     watek.blad.connect(bledy.append)
     watek.run()  # wywolujemy run() wprost, bez osobnego watku
     assert bledy == ["Film jest dłuższy niż 30 minut."]
+
+
+# ---------- nowe zadanie ----------
+
+# w "Nowe zadanie" mozna wybrac wgrany film i reportera z listy, nie ma probki glosu
+def test_nowe_zadanie_listy(app, monkeypatch):
+    filmy = []
+    for nazwa, status in [("a.mp4", "OCZEKUJE"), ("b.mp4", "DO_AKCEPTACJI"), ("c.mp4", "ODRZUCONY")]:
+        filmy.append({"nazwa": nazwa, "plik": nazwa, "status": status, "dodano": "dzis", "dlugosc": 5,
+                      "rozdzielczosc": "320x240", "kodek": "H.264", "wynik": "w.mp4"})
+    monkeypatch.setattr(magazyn, "wczytaj_liste", lambda: filmy)
+    monkeypatch.setattr(reporterzy, "wczytaj_reporterow",
+                        lambda: [{"id": "r1", "nazwa": "Anna", "pliki": ["reporterzy/r1/x.jpg"]}])
+
+    okno = OknoGlowne(Uzytkownik("1", "admin", ROLA_ADMIN))
+    zakladka = okno.zakladka_nowe_zadanie
+
+    # do wyboru tylko filmy, ktore mozna przetworzyc
+    assert [f["nazwa"] for f in zakladka.filmy] == ["a.mp4", "c.mp4"]
+    assert zakladka.przycisk_z_listy.isChecked()
+
+    # reporter z listy trafia do ustawien
+    assert zakladka.pole_reporter.count() == 2
+    assert zakladka.ustawienia().zdjecia_reportera == []
+    zakladka.pole_reporter.setCurrentIndex(1)
+    assert zakladka.ustawienia().zdjecia_reportera[0].endswith("x.jpg")
+
+    # nie ma juz pola na probke glosu
+    assert not hasattr(zakladka, "probka_glosu")
+
+    # osobny dzwiek MP3 mozna wybrac i wyczyscic
+    zakladka.pole_mp3.setText("glos.mp3")
+    zakladka.wyczysc()
+    assert zakladka.pole_mp3.text() == ""
+
+
+
+# ---------- odtwarzacz ----------
+
+# odtwarzacz Qt nie umie H.265, wiec taki oryginal zamieniamy na H.264 tylko do podgladu
+@pytest.mark.skipif(not jest_ffmpeg, reason="brak FFmpeg w PATH")
+def test_podglad_h265(app, tmp_path, monkeypatch):
+    from chillicenzo.gui import odtwarzacz
+    from chillicenzo.potoki.ffmpeg import odczytaj_film
+    folder = tmp_path / "magazyn"
+    film = magazyn.wgraj_film(zrob_film(tmp_path / "h265.mp4", kodek="libx265"), folder)
+    oryginalna = magazyn.odszyfruj_kopie
+    monkeypatch.setattr(magazyn, "odszyfruj_kopie", lambda nazwa: oryginalna(nazwa, folder))
+
+    watek = odtwarzacz.WatekPodgladu(1, film["plik"])
+    gotowe = []
+    bledy = []
+    watek.gotowe.connect(lambda nr, sciezka: gotowe.append(sciezka))
+    watek.blad.connect(lambda nr, tekst: bledy.append(tekst))
+    watek.run()  # wprost, bez osobnego watku
+
+    assert bledy == []
+    assert odczytaj_film(gotowe[0])["kodek"] == "h264"
+    # zostaje tylko kopia do podgladu, odszyfrowany oryginal H.265 jest juz usuniety
+    assert [p.name for p in (folder / magazyn.FOLDER_TYMCZASOWY).iterdir()] == [os.path.basename(gotowe[0])]

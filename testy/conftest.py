@@ -30,3 +30,10 @@ def zrob_film(sciezka, kodek="libx264", obraz=True, dzwiek=False):
 @pytest.fixture
 def film_h264(tmp_path):
     return zrob_film(tmp_path / "film.mp4")
+
+
+# testy szyfruja osobnym kluczem w folderze tymczasowym, a nie prawdziwym kluczem z APPDATA
+@pytest.fixture(autouse=True)
+def klucz_testowy(tmp_path_factory, monkeypatch):
+    from chillicenzo.dane import szyfrowanie
+    monkeypatch.setattr(szyfrowanie, "PLIK_KLUCZA", tmp_path_factory.getbasetemp() / "klucz_testowy.bin")

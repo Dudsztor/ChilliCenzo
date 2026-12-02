@@ -1,0 +1,730 @@
+# testy potoku: wektor reportera, filtr dzwieku, tekst, caly przebieg na atrapach modeli i menedzer zadan
+
+import importlib.util
+import subprocess
+
+import cv2
+import numpy as np
+import pytest
+
+from chillicenzo.dane import magazyn
+from chillicenzo.kontrakty import STATUS_DO_AKCEPTACJI, STATUS_OCZEKUJE, UstawieniaZadania
+from chillicenzo.potoki.audio import glos, reguly
+from chillicenzo.potoki.audio.pii_detector import PIISpan, WordToken
+from chillicenzo.potoki import ffmpeg
+from chillicenzo.potoki.ffmpeg import czytaj_dzwiek, czytaj_klatki, czytaj_klatki_w_tle, odczytaj_film
+from chillicenzo.potoki.wideo import tekst, twarze
+from chillicenzo.potoki.wideo.przebieg import przetworz_film
+from chillicenzo.uslugi import zadania
+from conftest import wymaga_ffmpeg, zrob_film
+
+# czy jest InsightFace (prawdziwy model)
+jest_insightface = importlib.util.find_spec("insightface") is not None
+
+
+# atrapa modelu: zawsze widzi jedna twarz i zamalowuje ja na czarno
+class AtrapaSilnika:
+    def __init__(self):
+        self.zresetowane = []
+
+    def process_frame(self, frame, target_embedding, stream_id="default", fps=30.0, apply_blur=False):
+        if apply_blur:
+            frame[80:140, 100:160] = 0
+        return [{"track_id": 1, "bbox": [100, 80, 160, 140], "censor": True}]
+
+    def reset_stream(self, stream_id="default"):
+        self.zresetowane.append(stream_id)
+
+    def compute_embedding(self, obrazy):
+        return np.ones(twarze.DLUGOSC_WEKTORA, dtype=np.float32)
+
+
+# atrapa RapidOCR: zawsze widzi jeden napis w lewym gornym rogu
+class AtrapaTekstu:
+    def __init__(self, odczyt=("KR 4X921", 0.99)):
+        self.odczyt = odczyt  # co "odczytuje" z wykrytej ramki
+
+    def znajdz(self, klatka):
+        return [[[10, 10], [60, 10], [60, 30], [10, 30]]]
+
+    def odczytaj(self, klatka, lista_rogow, obroc=False):
+        return [self.odczyt for _ in lista_rogow]
+
+
+# atrapa detektora z modelu: zawsze znajduje telefon miedzy 0.2 a 0.5 s
+class AtrapaPII:
+    def detect(self, slowa):
+        return [PIISpan("PHONE", "600 123 456", 0.2, 0.5)]
+
+
+# atrapa modelu mowy: zawsze "slyszy" ten sam tekst
+class AtrapaAudio:
+    def __init__(self):
+        self._pii = AtrapaPII()
+
+    def _transcribe_pcm(self, probki, przesuniecie):
+        return slowa("mój 0.0 numer 0.1 600 0.2 123 0.3 456 0.4")
+
+
+# "slowo czas slowo czas ..." -> lista slow z Whispera (kazde trwa 0.1 s)
+def slowa(tekst):
+    kawalki = tekst.split()
+    wynik = []
+    for i in range(0, len(kawalki), 2):
+        start = float(kawalki[i + 1])
+        wynik.append(WordToken(kawalki[i], start, start + 0.1))
+    return wynik
+
+
+# wszystkie atrapy naraz w menedzerze zadan
+def podmien_modele(monkeypatch):
+    monkeypatch.setattr(zadania, "wez_silnik", AtrapaSilnika)
+    monkeypatch.setattr(zadania, "wez_detektor_tekstu", AtrapaTekstu)
+    monkeypatch.setattr(zadania, "wez_silnik_audio", AtrapaAudio)
+
+
+# glosnosc fragmentu dzwieku (pierwiastek ze sredniego kwadratu)
+def glosnosc(probki, od, do, czestotliwosc=16000):
+    fragment = probki[int(od * czestotliwosc):int(do * czestotliwosc)]
+    return float(np.sqrt(np.mean(fragment ** 2)))
+
+
+# dominujaca czestotliwosc fragmentu w Hz
+def czestotliwosc_dzwieku(probki, od, do, czestotliwosc=16000):
+    fragment = probki[int(od * czestotliwosc):int(do * czestotliwosc)]
+    widmo = np.abs(np.fft.rfft(fragment))
+    return np.argmax(widmo) * czestotliwosc / len(fragment)
+
+
+# ---------- filtr dzwieku ----------
+
+def test_filtr_dzwieku():
+    filtr = glos.filtr_dzwieku([{"start_sec": 1.0, "end_sec": 2.5}, {"start_sec": 4, "end_sec": 5}], 4)
+    assert "between(t,1.000,2.500)+between(t,4.000,5.000)" in filtr
+    assert "rubberband=pitch=1.25992" in filtr  # 4 poltony = 2^(4/12)
+    # wyciszenie na koncu, po zmianie glosu
+    assert filtr.index("rubberband") < filtr.index("volume")
+
+
+# bez danych osobowych i bez przesuniecia nie ma czego zmieniac
+def test_filtr_dzwieku_pusty():
+    assert glos.filtr_dzwieku([], 0) is None
+    assert glos.filtr_dzwieku([], 2).startswith("rubberband")
+
+
+# ---------- tekst ----------
+
+# napis z 4 rogow zamieniamy na prostokat
+def test_wykryj_tekst():
+    klatka = np.zeros((100, 100, 3), np.uint8)
+    assert tekst.wykryj_tekst(AtrapaTekstu(), klatka) == [[10, 10, 60, 30]]
+
+
+# ramka, w ktorej nie da sie odczytac napisu (np. toster), nie jest rozmazywana
+def test_wykryj_tekst_bez_napisu():
+    klatka = np.zeros((100, 100, 3), np.uint8)
+    assert tekst.wykryj_tekst(AtrapaTekstu(("國", 0.4)), klatka) == []  # znak chinski
+    assert tekst.wykryj_tekst(AtrapaTekstu(("C", 0.9)), klatka) == []  # jeden znak
+    assert tekst.wykryj_tekst(AtrapaTekstu(("Columbia", 0.3)), klatka) == []  # niepewny odczyt
+
+
+# tekst wykrywany co kilka klatek w osobnym watku; ramka jest rozmazywana troche przed wykryciem
+# (napis, ktory dopiero sie pojawia) i jeszcze chwile po zniknieciu napisu
+def test_tekst_w_tle():
+    co_ile = tekst.CO_ILE_KLATEK
+    napis = 2 * co_ile  # napis "widac" tylko na tej klatce (trzecie wykrycie)
+
+    # numer klatki zapisany w jej pikselach
+    class NapisNaJednej(AtrapaTekstu):
+        def znajdz(self, klatka):
+            if klatka[0, 0, 0] == napis:
+                return [[[10, 10], [60, 10], [60, 30], [10, 30]]]
+            return []
+
+    w_tle = tekst.TekstWTle(NapisNaJednej())
+    ile = napis + co_ile + tekst.PAMIEC_KLATEK + 10
+    gotowe = []
+    for nr in range(ile):
+        klatka = np.full((40, 80, 3), nr, np.uint8)
+        gotowe += w_tle.dodaj(nr, klatka, klatka)
+    gotowe += w_tle.zakoncz()
+
+    assert [nr for nr, _, _ in gotowe] == list(range(ile))  # wszystkie klatki, po kolei
+    z_ramka = [nr for nr, _, ramki in gotowe if ramki]
+    # od klatki 0 (jej dwa nastepne wykrycia to co_ile i napis) do napis + CO_ILE_KLATEK + PAMIEC_KLATEK
+    assert z_ramka == list(range(0, napis + co_ile + tekst.PAMIEC_KLATEK + 1))
+
+
+# duza klatka (np. 4K) idzie do wykrywania tekstu zmniejszona, a ramki wracaja w wymiarach pelnej klatki
+def test_kopia_do_tekstu():
+    duza = np.zeros((2160, 3840, 3), np.uint8)
+    mala, skala = tekst.kopia_do_tekstu(duza)
+    assert mala.shape == (1080, 1920, 3)
+    assert skala == 2.0
+    # mala klatka to zwykla kopia
+    kopia, skala = tekst.kopia_do_tekstu(np.zeros((40, 80, 3), np.uint8))
+    assert kopia.shape == (40, 80, 3) and skala == 1.0
+
+    class StalyNapis(AtrapaTekstu):
+        def znajdz(self, klatka):
+            return [[[10, 10], [60, 10], [60, 30], [10, 30]]]
+
+    w_tle = tekst.TekstWTle(StalyNapis())
+    gotowe = w_tle.dodaj(0, duza, mala, 2.0) + w_tle.zakoncz()
+    assert gotowe[0][2] == [[20, 20, 120, 60]]
+
+
+# blad w watku tekstu nie ginie, tylko wychodzi przy oddawaniu klatek
+def test_tekst_w_tle_blad():
+    class Zepsuty(AtrapaTekstu):
+        def znajdz(self, klatka):
+            raise RuntimeError("zepsute")
+
+    w_tle = tekst.TekstWTle(Zepsuty())
+    klatka = np.zeros((40, 80, 3), np.uint8)
+    with pytest.raises(RuntimeError):
+        for nr in range(20):
+            w_tle.dodaj(nr, klatka, klatka)
+        w_tle.zakoncz()
+    w_tle.zamknij()
+
+
+# napis stojacy w miejscu czytamy raz (i co jakis czas od nowa), a przesuniety od razu
+def test_pamiec_odczytow():
+    class Liczacy(AtrapaTekstu):
+        def __init__(self):
+            super().__init__()
+            self.odczytane = 0
+            self.przesuniecie = 0
+
+        def znajdz(self, klatka):
+            x = 10 + self.przesuniecie
+            return [[[x, 10], [x + 50, 10], [x + 50, 30], [x, 30]]]
+
+        def odczytaj(self, klatka, lista_rogow, obroc=False):
+            self.odczytane += len(lista_rogow)
+            return super().odczytaj(klatka, lista_rogow, obroc)
+
+    detektor = Liczacy()
+    pamiec = tekst.PamiecOdczytow()
+    klatka = np.zeros((100, 200, 3), np.uint8)
+    for _ in range(tekst.ODSWIEZANIE_ODCZYTU):
+        assert tekst.wykryj_tekst(detektor, klatka, pamiec) == [[10, 10, 60, 30]]
+    assert detektor.odczytane == 1  # tylko pierwszy raz
+    tekst.wykryj_tekst(detektor, klatka, pamiec)
+    assert detektor.odczytane == 2  # po ODSWIEZANIE_ODCZYTU wykryciach czytamy jeszcze raz
+    detektor.przesuniecie = 100  # napis gdzie indziej
+    tekst.wykryj_tekst(detektor, klatka, pamiec)
+    assert detektor.odczytane == 3
+
+
+# falszywa ramka (np. toster) zapamietana jako "nie napis" tez nie jest czytana co chwile
+def test_pamiec_odczytow_nie_napis():
+    detektor = AtrapaTekstu(("國", 0.4))
+    pamiec = tekst.PamiecOdczytow()
+    klatka = np.zeros((100, 100, 3), np.uint8)
+    for _ in range(5):
+        assert tekst.wykryj_tekst(detektor, klatka, pamiec) == []
+
+
+# atrapa z podanymi ramkami (prostokaty [x1, y1, x2, y2]) i odczytem, ktory sie nie udaje
+class StaleRamki(AtrapaTekstu):
+    def __init__(self, prostokaty, odczyt=("國", 0.4)):
+        super().__init__(odczyt)
+        self.prostokaty = prostokaty
+
+    def znajdz(self, klatka):
+        return [[[x1, y1], [x2, y1], [x2, y2], [x1, y2]] for x1, y1, x2, y2 in self.prostokaty]
+
+
+# kilka linijek jedna pod druga (kartka) rozmazujemy nawet bez udanego odczytu, razem z obrysem calosci
+def test_blok_linijek():
+    linijki = [[100, 100, 300, 120], [100, 130, 260, 150], [100, 160, 320, 180]]
+    klatka = np.zeros((400, 400, 3), np.uint8)
+    wynik = tekst.wykryj_tekst(StaleRamki(linijki), klatka)
+    assert wynik == linijki + [[100, 100, 320, 180]]
+    # dwie linijki to jeszcze nie kartka (np. dwa napisy na koszulce), a niepewny odczyt je odrzuca
+    assert tekst.wykryj_tekst(StaleRamki(linijki[:2]), klatka) == []
+
+
+# ktore ramki tworza blok: linijki blisko siebie, podobnej wysokosci, szerokie
+def test_znajdz_bloki():
+    # kartka: 3 linijki, w tym ostatnia podzielona na dwa kawalki obok siebie
+    kartka = [[0, 0, 200, 20], [0, 30, 150, 50], [0, 60, 90, 80], [100, 60, 200, 80]]
+    assert tekst.znajdz_bloki(kartka) == [[0, 1, 2, 3]]
+    # za duze odstepy miedzy linijkami
+    assert tekst.znajdz_bloki([[0, 0, 200, 20], [0, 100, 200, 120], [0, 200, 200, 220]]) == []
+    # bardzo rozne wielkosci liter
+    assert tekst.znajdz_bloki([[0, 0, 200, 20], [0, 25, 400, 105], [0, 110, 200, 130]]) == []
+    # waskie, wysokie ramki (np. wlosy, garnek) to nie linijki
+    assert tekst.znajdz_bloki([[0, 0, 30, 60], [0, 70, 30, 130], [0, 140, 30, 200]]) == []
+
+
+# kartka trzymana do gory nogami: odczyt sie nie udaje, ale po obroceniu o 180 stopni tak
+def test_odczyt_do_gory_nogami():
+    class DoGoryNogami(StaleRamki):
+        def odczytaj(self, klatka, lista_rogow, obroc=False):
+            if obroc:
+                return [("Columbia", 0.9) for _ in lista_rogow]
+            return [("uᴉqɯnloƆ", 0.2) for _ in lista_rogow]
+
+    klatka = np.zeros((200, 400, 3), np.uint8)
+    assert tekst.wykryj_tekst(DoGoryNogami([[10, 10, 200, 30]]), klatka) == [[10, 10, 200, 30]]
+    # obracamy tylko linijki: kwadratowej ramki (np. toster) nie
+    assert tekst.wykryj_tekst(DoGoryNogami([[10, 10, 60, 60]]), klatka) == []
+
+
+# ramka lekko przesunieta (kamera z reki) to ta sama ramka, dalej albo innej wielkosci juz nie
+def test_ta_sama_ramka():
+    ramka = [100, 100, 140, 115]  # mala: IoU po przesunieciu o kilka pikseli szybko spada
+    assert tekst.ta_sama(ramka, [110, 106, 150, 121])
+    assert tekst.pokrycie(ramka, [110, 106, 150, 121]) < tekst.PROG_TEJ_SAMEJ
+    assert not tekst.ta_sama(ramka, [150, 100, 190, 115])  # przesunieta o wiecej niz wysokosc
+    assert not tekst.ta_sama(ramka, [100, 100, 200, 115])  # duzo szersza
+
+
+# ramka uznana za "nie napis" jest czytana jeszcze raz szybciej niz napis
+def test_pamiec_odswiezanie_nie_napisu():
+    class Liczacy(StaleRamki):
+        odczytane = 0
+
+        def odczytaj(self, klatka, lista_rogow, obroc=False):
+            if not obroc:
+                self.odczytane += len(lista_rogow)
+            return super().odczytaj(klatka, lista_rogow, obroc)
+
+    detektor = Liczacy([[10, 10, 60, 60]])
+    pamiec = tekst.PamiecOdczytow()
+    klatka = np.zeros((100, 100, 3), np.uint8)
+    for _ in range(tekst.ODSWIEZANIE_NIE_NAPISU + 1):
+        tekst.wykryj_tekst(detektor, klatka, pamiec)
+    assert tekst.ODSWIEZANIE_NIE_NAPISU < tekst.ODSWIEZANIE_ODCZYTU
+    assert detektor.odczytane == 2
+
+
+# z dlugiej linijki do odczytu idzie tylko poczatek (czas odczytu rosnie z dlugoscia)
+def test_odczyt_poczatku_linijki():
+    class Ocr:
+        def get_crop_img_list(self, klatka, rogi):
+            return [np.zeros((20, 500, 3), np.uint8), np.zeros((20, 60, 3), np.uint8)]
+
+        def text_rec(self, wycinki):
+            self.szerokosci = [w.shape[1] for w in wycinki]
+            return [("ab", 0.9) for _ in wycinki], 0
+
+    ocr = Ocr()
+    detektor = tekst.DetektorTekstu(lambda: ocr)
+    detektor.odczytaj(np.zeros((100, 600, 3), np.uint8), [[[0, 0], [1, 0], [1, 1], [0, 1]]] * 2)
+    assert ocr.szerokosci == [20 * tekst.MAKS_DLUGOSC_ODCZYTU, 60]
+
+
+# model wykrywania z wejsciem w bajtach daje to samo co oryginalny z przeliczaniem w numpy
+def test_model_z_bajtami():
+    rapidocr = pytest.importorskip("rapidocr_onnxruntime")
+    import onnxruntime as ort
+    from pathlib import Path
+
+    sciezka = Path(rapidocr.__file__).parent / "models" / "ch_PP-OCRv4_det_infer.onnx"
+    obraz = np.random.default_rng(0).integers(0, 256, (64, 96, 3), dtype=np.uint8)
+    obraz[20:30, 10:80] = 0  # cos w rodzaju linijki
+    oryginalny = ort.InferenceSession(str(sciezka), providers=["CPUExecutionProvider"])
+    wejscie = cv2.dnn.blobFromImage(obraz, 1 / 127.5, (96, 64), (127.5, 127.5, 127.5))
+    oczekiwana = oryginalny.run(None, {oryginalny.get_inputs()[0].name: wejscie})[0]
+    nowy = ort.InferenceSession(tekst.model_z_bajtami(), providers=["CPUExecutionProvider"])
+    mapa = nowy.run(None, {"obraz": obraz[np.newaxis]})[0]
+    assert mapa.shape == oczekiwana.shape
+    assert np.abs(mapa - oczekiwana).max() < 1e-4
+
+
+# rozmycie zmienia napis, a reszta klatki zostaje
+def test_rozmaz_tekst():
+    klatka = np.random.randint(0, 255, (200, 200, 3), dtype=np.uint8)
+    oryginal = klatka.copy()
+    tekst.rozmaz_tekst(klatka, [50, 50, 150, 80])
+    assert not np.array_equal(klatka[50:80, 50:150], oryginal[50:80, 50:150])
+    assert np.array_equal(klatka[150:, :], oryginal[150:, :])
+
+
+# ---------- wektor reportera ----------
+
+# bez reportera = same zera, nikt nie pasuje
+def test_brak_reportera():
+    wektor = twarze.wektor_reportera(None, [])
+    assert wektor.shape == (512,)
+    assert not wektor.any()
+
+
+# ---------- caly przebieg ----------
+
+# film przechodzi przez potok, ma tyle samo klatek, rozmyta twarz i dzwiek
+@wymaga_ffmpeg
+def test_przebieg_z_dzwiekiem(tmp_path):
+    wejscie = zrob_film(tmp_path / "wej.mp4", dzwiek=True)
+    wyjscie = tmp_path / "wyj.mp4"
+    silnik = AtrapaSilnika()
+    procenty = []
+
+    wynik = przetworz_film(wejscie, wyjscie, UstawieniaZadania(), silnik, None, procenty.append,
+                           AtrapaTekstu(), AtrapaAudio())
+
+    assert wynik["klatki"] == 10
+    assert wynik["zamaskowane_twarze"] == 1
+    assert wynik["klatki_z_tekstem"] == 10
+    # model i nasze reguly znalazly to samo, wiec jeden przedzial (z marginesem), bez samego numeru
+    assert len(wynik["wyciszone"]) == 1
+    assert wynik["wyciszone"][0].startswith("PHONE+NUMER ")
+    # wyciszenie z marginesem obejmuje wszystkie 5 slow ("mój numer 600 123 456")
+    assert wynik["usuniete_slowa"] == 5
+    assert procenty[-1] == 100
+    assert len(silnik.zresetowane) == 1  # model zapomnial tory po filmie
+    assert odczytaj_film(wyjscie)["szerokosc"] == 320
+    dzwiek = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+                             "stream=codec_type", "-of", "csv=p=0", str(wyjscie)],
+                            capture_output=True, text=True).stdout
+    assert "audio" in dzwiek
+
+    # w czasie "telefonu" cisza, poza nim pisk 440 Hz przesuniety o 4 poltony (ok. 554 Hz)
+    probki = czytaj_dzwiek(wyjscie, 16000)
+    assert glosnosc(probki, 0.25, 0.45) < 0.01
+    assert glosnosc(probki, 0.85, 0.98) > 0.05
+    assert abs(czestotliwosc_dzwieku(probki, 0.85, 0.98) - 554) < 20
+    # dzwiek przygotowany w trakcie i sam obraz to pliki tymczasowe, po filmie ich nie ma
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["wej.mp4", "wyj.mp4"]
+
+
+# film bez dzwieku: model mowy nie jest wolany i nic sie nie wywraca
+@wymaga_ffmpeg
+def test_przebieg_bez_dzwieku(tmp_path):
+    wejscie = zrob_film(tmp_path / "wej.mp4")
+    wynik = przetworz_film(wejscie, tmp_path / "wyj.mp4", UstawieniaZadania(rozmazuj_twarze=False),
+                           None, None, None, AtrapaTekstu(), None)
+    assert wynik["wyciszenia"] == 0
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["wej.mp4", "wyj.mp4"]
+
+
+# dzwiek z filtrem do osobnego pliku (zaraz po rozpoznaniu mowy), film bez dzwieku = brak pliku
+@wymaga_ffmpeg
+def test_przygotuj_dzwiek(tmp_path):
+    z_dzwiekiem = zrob_film(tmp_path / "a.mp4", dzwiek=True)
+    assert ffmpeg.przygotuj_dzwiek(z_dzwiekiem, tmp_path / "a.m4a", "volume=0")
+    assert glosnosc(czytaj_dzwiek(tmp_path / "a.m4a", 16000), 0.1, 0.9) < 0.01
+    bez_dzwieku = zrob_film(tmp_path / "b.mp4")
+    assert not ffmpeg.przygotuj_dzwiek(bez_dzwieku, tmp_path / "b.m4a")
+    assert not (tmp_path / "b.m4a").exists()
+
+
+# bez zaznaczonych twarzy model nie jest w ogole potrzebny, film skalujemy do 720p
+@wymaga_ffmpeg
+def test_przebieg_bez_twarzy_skalowanie(tmp_path):
+    wejscie = zrob_film(tmp_path / "wej.mp4")
+    wyjscie = tmp_path / "wyj.mov"
+    ustawienia = UstawieniaZadania(rozmazuj_twarze=False, rozmazuj_tekst=False, moduluj_glos=False,
+                                   rozdzielczosc_wyjscia=(1280, 720))
+    przetworz_film(wejscie, wyjscie, ustawienia, None, None)
+    info = odczytaj_film(wyjscie)
+    assert (info["szerokosc"], info["wysokosc"]) == (1280, 720)
+
+
+# prawdziwy model na planszy testowej bez twarzy: nic nie rozmazuje i sie nie wywraca
+@wymaga_ffmpeg
+@pytest.mark.skipif(not jest_insightface, reason="brak InsightFace")
+def test_prawdziwy_model(tmp_path):
+    silnik = zadania.wez_silnik()
+    wejscie = zrob_film(tmp_path / "wej.mp4")
+    ustawienia = UstawieniaZadania(rozmazuj_tekst=False, moduluj_glos=False)
+    wynik = przetworz_film(wejscie, tmp_path / "wyj.mp4", ustawienia, silnik,
+                           twarze.wektor_reportera(silnik, []))
+    assert wynik["klatki"] == 10
+    assert wynik["zamaskowane_twarze"] == 0
+
+
+# ---------- menedzer zadan ----------
+
+# zadanie przechodzi do DO_AKCEPTACJI i ma plik wynikowy
+@wymaga_ffmpeg
+def test_zadanie_do_akceptacji(tmp_path, monkeypatch):
+    podmien_modele(monkeypatch)
+    folder = tmp_path / "magazyn"
+    wejscie = zrob_film(tmp_path / "wej.mp4", dzwiek=True)
+
+    film = zadania.utworz_zadanie(wejscie, UstawieniaZadania(), folder)
+    assert film["status"] == STATUS_OCZEKUJE
+    film = zadania.przetworz_zadanie(film, UstawieniaZadania(), folder=folder)
+
+    assert film["status"] == STATUS_DO_AKCEPTACJI
+    assert film["twarze"] == 1
+    assert film["wyciszenia"] == 1
+    assert (folder / film["wynik"]).exists()
+
+    # usuniecie zadania usuwa tez wynik
+    magazyn.usun_film(film["plik"], folder)
+    assert not (folder / film["wynik"]).exists()
+
+
+# blad w potoku = zadanie wraca do OCZEKUJE z opisem bledu
+@wymaga_ffmpeg
+def test_zadanie_z_bledem(tmp_path, monkeypatch):
+    def zepsuty_silnik():
+        raise twarze.BrakDetektora("brak modelu")
+
+    podmien_modele(monkeypatch)
+    monkeypatch.setattr(zadania, "wez_silnik", zepsuty_silnik)
+    folder = tmp_path / "magazyn"
+    film = zadania.utworz_zadanie(zrob_film(tmp_path / "wej.mp4"), UstawieniaZadania(), folder)
+
+    with pytest.raises(twarze.BrakDetektora):
+        zadania.przetworz_zadanie(film, UstawieniaZadania(), folder=folder)
+
+    film = magazyn.wczytaj_liste(folder)[0]
+    assert film["status"] == STATUS_OCZEKUJE
+    assert film["blad"] == "brak modelu"
+
+
+# liczby zapisane przez Whispera po swojemu tez sa wyciszane
+def test_reguly_liczby():
+    # telefon w kawalkach
+    znalezione = reguly.znajdz_liczby(slowa("ja 0 mówię 1 5 2 .01 3 .99 4 .78 5 dzięki 6"))
+    assert [(p["start_sec"], p["end_sec"]) for p in znalezione] == [(2, 5.1)]
+    # krotka liczba po "pestel" (pomylka Whispera) tez
+    znalezione = reguly.znajdz_liczby(slowa("mój 0 pestel 1 zaczyna 2 się 3 od 4 98 5"))
+    assert len(znalezione) == 1
+    # kod pocztowy razem z miastem
+    znalezione = reguly.znajdz_liczby(slowa("z 0 kodu 1 posztowego 2 3300 3 Tarnów 4 i 5"))
+    assert znalezione[0]["end_sec"] == 4.1
+    # zwykla krotka liczba zostaje
+    assert reguly.znajdz_liczby(slowa("mam 0 3 1 koty 2 i 3 2024 4 rok 5")) == []
+
+
+def test_reguly_mail_i_imie():
+    maile = reguly.znajdz_maile(slowa("mój 0 mail 1 to 2 ziemniak 3 małpa 4 gmail 5 .com 6 i 7 tyle 8"))
+    assert maile and min(p["start_sec"] for p in maile) == 2
+    imiona = reguly.znajdz_imiona(slowa("Nazywam 0 się 1 Jan 2 Kowalski. 3 Dzień 4"))
+    assert [(p["start_sec"], p["end_sec"]) for p in imiona] == [(2, 3.1)]
+
+
+def test_polacz_przedzialy():
+    przedzialy = [
+        {"entity_type": "PHONE", "start_sec": 1, "end_sec": 3},
+        {"entity_type": "NUMER", "start_sec": 2, "end_sec": 4},
+        {"entity_type": "PERSON", "start_sec": 5, "end_sec": 6},
+    ]
+    polaczone = glos.polacz_przedzialy(przedzialy)
+    assert [(p["entity_type"], p["start_sec"], p["end_sec"]) for p in polaczone] == [
+        ("PHONE+NUMER", 1, 4), ("PERSON", 5, 6)]
+
+
+# film ze zmienna liczba klatek (jak z telefonu): r_frame_rate = 120, a naprawde ok. 30 kl/s
+# kazda klatke czytamy tylko raz, bez kopii dokladanych przez ffmpeg
+@wymaga_ffmpeg
+def test_film_ze_zmienna_liczba_klatek(tmp_path):
+    sciezka = tmp_path / "telefon.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=120:duration=1",
+                    "-vf", "select='not(mod(n,4))+eq(n,5)'", "-fps_mode", "vfr",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", str(sciezka)], check=True)
+
+    info = odczytaj_film(sciezka)
+    assert 25 < info["fps"] < 40  # a nie 120
+    klatki = list(czytaj_klatki(sciezka, info["szerokosc"], info["wysokosc"]))
+    assert len(klatki) == 31  # a nie ok. 120
+
+
+# film 60 kl/s przetwarzamy i zapisujemy w 30 kl/s (polowa pracy), dlugosc i dzwiek bez zmian
+@wymaga_ffmpeg
+def test_film_60_kl_s(tmp_path):
+    wejscie = tmp_path / "60.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=60:duration=1",
+                    "-f", "lavfi", "-i", "sine=f=440:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-shortest", str(wejscie)], check=True)
+    wyjscie = tmp_path / "wyj.mp4"
+
+    wynik = przetworz_film(wejscie, wyjscie, UstawieniaZadania(), AtrapaSilnika(), None, None,
+                           AtrapaTekstu(), AtrapaAudio())
+
+    assert wynik["klatki"] == 30
+    klatki_wyniku = subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v",
+                                    "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", str(wyjscie)],
+                                   capture_output=True, text=True).stdout.strip()
+    assert klatki_wyniku == "30"  # zadna klatka nie zostala ucieta przy dolaczaniu dzwieku
+    info = odczytaj_film(wyjscie)
+    assert abs(info["fps"] - 30) < 0.5
+    assert abs(info["dlugosc"] - 1.0) < 0.1
+    assert not list(tmp_path.glob("*_obraz*"))  # plik tymczasowy z samym obrazem zostal usuniety
+
+
+# rozmiar wykrywania twarzy dopasowany do proporcji filmu (bez czarnych pol), dluzszy bok 800
+def test_rozmiar_wykrywania_twarzy():
+    class Model:
+        input_size = (800, 800)
+        input_sizes = [(800, 800)]
+
+    class Silnik:
+        det_model = Model()
+
+    silnik = Silnik()
+    twarze.ustaw_rozmiar_wykrywania(silnik, 1024, 576)
+    assert silnik.det_model.input_sizes == [(800, 448)]
+    twarze.ustaw_rozmiar_wykrywania(silnik, 1080, 1920)  # film pionowy z telefonu
+    assert silnik.det_model.input_sizes == [(448, 800)]
+
+
+# zdjecie reportera dostaje ten z dwoch rozmiarow filmowych, w ktorym twarz wychodzi wieksza
+def test_rozmiar_dla_zdjecia():
+    assert twarze.rozmiar_dla_zdjecia(1536, 2048) == (448, 800)  # pionowe z telefonu
+    assert twarze.rozmiar_dla_zdjecia(4000, 3000) == (800, 448)  # poziome
+    assert twarze.rozmiar_dla_zdjecia(281, 231) == (800, 448)  # maly poziomy wycinek
+    assert twarze.rozmiar_dla_zdjecia(500, 500) in [(800, 448), (448, 800)]
+
+
+# wektor reportera: kazde zdjecie w swoim rozmiarze wykrywania, zdjecie bez twarzy pomijamy,
+# a po wszystkim model wraca do rozmiaru filmu
+def test_wektor_reportera_rozmiar_na_zdjecie(tmp_path):
+    import cv2
+
+    class Model:
+        input_size = (800, 448)
+        input_sizes = [(800, 448)]
+
+    class Silnik:
+        def __init__(self):
+            self.det_model = Model()
+            self.rozmiary = []
+
+        def compute_embedding(self, obrazy):
+            self.rozmiary.append(self.det_model.input_size)
+            if obrazy[0].mean() == 0:
+                raise ValueError("brak twarzy")
+            wektor = np.zeros(512, np.float32)
+            wektor[0 if obrazy[0].shape[0] > obrazy[0].shape[1] else 1] = 1
+            return wektor
+
+    sciezki = []
+    for nr, (wys, szer, kolor) in enumerate([(2048, 1536, 100), (300, 400, 100), (300, 400, 0)]):
+        sciezka = tmp_path / f"zdjecie{nr}.png"
+        cv2.imencode(".png", np.full((wys, szer, 3), kolor, np.uint8))[1].tofile(str(sciezka))
+        sciezki.append(sciezka)
+
+    silnik = Silnik()
+    wektor = twarze.wektor_reportera(silnik, sciezki)
+    assert silnik.rozmiary == [(448, 800), (800, 448), (800, 448)]
+    # srednia z dwoch zdjec z twarza, znowu dlugosci 1
+    assert np.allclose(wektor[:2], [1 / np.sqrt(2), 1 / np.sqrt(2)])
+    assert silnik.det_model.input_size == (800, 448)
+
+    # zadne zdjecie nie ma twarzy
+    with pytest.raises(twarze.BrakDetektora):
+        twarze.wektor_reportera(silnik, sciezki[2:])
+    assert silnik.det_model.input_size == (800, 448)
+    twarze.ustaw_rozmiar_wykrywania(AtrapaSilnika(), 1024, 576)  # atrapa bez modelu nie przeszkadza
+
+
+# czytanie w tle daje te same klatki co zwykle, mozna przerwac w polowie, a blad watku nie ginie
+@wymaga_ffmpeg
+def test_czytanie_w_tle(tmp_path, monkeypatch):
+    sciezka = zrob_film(tmp_path / "f.mp4")
+    info = odczytaj_film(sciezka)
+    zwykle = list(czytaj_klatki(sciezka, info["szerokosc"], info["wysokosc"]))
+    w_tle = list(czytaj_klatki_w_tle(sciezka, info["szerokosc"], info["wysokosc"]))
+    assert len(w_tle) == len(zwykle)
+    assert all((a == b).all() for a, b in zip(zwykle, w_tle))
+
+    # przerwanie po 2 klatkach nie zawiesza programu
+    for nr, _ in enumerate(czytaj_klatki_w_tle(sciezka, info["szerokosc"], info["wysokosc"])):
+        if nr == 1:
+            break
+
+    def zepsute(*args):
+        yield np.zeros((2, 2, 3), np.uint8)
+        raise ffmpeg.BladFilmu("zepsuty plik")
+
+    monkeypatch.setattr(ffmpeg, "czytaj_klatki", zepsute)
+    with pytest.raises(ffmpeg.BladFilmu):
+        list(czytaj_klatki_w_tle(sciezka, 2, 2))
+
+
+# pikselizacja twarzy: tyle samo kratek dla malej i duzej twarzy (duza blisko kamery tez nieczytelna)
+def test_rozmaz_twarz():
+    for bok in [80, 1000]:
+        klatka = np.random.randint(0, 255, (bok + 20, bok + 20, 3), np.uint8)
+        twarze.rozmaz_twarz(klatka, 10, 10, 10 + bok, 10 + bok)
+        wycinek = klatka[10:10 + bok, 10:10 + bok]
+        # rozne kolory w jednym wierszu = liczba kratek w poprzek
+        kratki = len({tuple(piksel) for piksel in wycinek[0]})
+        assert kratki <= twarze.KRATKI_TWARZY
+    # pusty wycinek nic nie psuje
+    twarze.rozmaz_twarz(np.zeros((10, 10, 3), np.uint8), 5, 5, 5, 5)
+
+
+# ---------- sledzenie twarzy ----------
+
+# twarz zgubiona w jednym wykryciu (profil, ruch) dalej jest oddawana do rozmycia w przewidzianym
+# miejscu, ale tylko przez max_lost_blur wykryc i tylko jak byla wykryta wiecej niz raz
+@pytest.mark.skipif(not jest_insightface, reason="brak InsightFace")
+def test_tracker_zgubiona_twarz():
+    from chillicenzo.potoki.wideo.face_censor_engine import FaceTracker
+
+    tracker = FaceTracker(max_lost=10, max_lost_blur=2)
+    ramka = np.array([100, 100, 200, 220], np.float32)
+    nic = np.empty((0, 4), np.float32)
+    # wykryta tylko raz (np. falszywe wykrycie na nadruku): po zgubieniu od razu znika
+    tracker.update(np.array([ramka]), [np.zeros((5, 2))])
+    assert tracker.update(nic, []) == []
+    assert tracker.predict_step() == []
+
+    # wykryta dwa razy z rzedu: to juz prawdziwa twarz
+    tracker = FaceTracker(max_lost=10, max_lost_blur=2)
+    tracker.update(np.array([ramka]), [np.zeros((5, 2))])
+    wynik = tracker.update(np.array([ramka]), [np.zeros((5, 2))])
+    nr_toru = wynik[0][0]
+
+    # pierwsze i drugie nieudane wykrycie: tor dalej jest (bez punktow twarzy)
+    for _ in range(2):
+        wynik = tracker.update(nic, [])
+        assert [(tid, kps) for tid, _, kps in wynik] == [(nr_toru, None)]
+        assert [tid for tid, _, _ in tracker.predict_step()] == [nr_toru]
+    # trzecie: juz nie rozmazujemy, ale tracker jeszcze pamieta tor (moze go odnalezc)
+    assert tracker.update(nic, []) == []
+    assert tracker.predict_step() == []
+    wynik = tracker.update(np.array([ramka]), [np.zeros((5, 2))])
+    assert wynik[0][0] == nr_toru
+
+
+# caly model twarzy z udawanym wykrywaniem: twarz wykryta na klatkach 0 i 2, na klatce 4 wykrywanie
+# jej nie znajduje, a i tak jest rozmazana na klatkach 4-5
+@pytest.mark.skipif(not jest_insightface, reason="brak InsightFace")
+def test_zgubiona_twarz_rozmazana():
+    from chillicenzo.potoki.wideo.face_censor_engine import FaceCensorEngine
+
+    class UdawaneWykrywanie:
+        def __init__(self):
+            self.ile = 0
+
+        def detect(self, klatka, max_num=0, metric="default"):
+            self.ile += 1
+            if self.ile <= 2:
+                punkty = np.array([[[130, 140], [170, 140], [150, 160], [135, 185], [165, 185]]], np.float32)
+                return np.array([[100, 100, 200, 220, 0.9]], np.float32), punkty
+            return np.empty((0, 5), np.float32), None
+
+    class UdawaneRozpoznawanie:
+        def get_feat(self, twarze):
+            return np.ones((len(twarze), 512), np.float32)
+
+    # bez __init__, zeby nie wczytywac prawdziwych modeli
+    silnik = FaceCensorEngine.__new__(FaceCensorEngine)
+    silnik.detect_interval = 2
+    silnik.similarity_threshold = 0.38
+    silnik.reverify_interval = 30
+    silnik.bob_lost_tolerance = 3
+    silnik.bbox_padding = 0.25
+    silnik.censor_policy = "except_bob"
+    silnik.det_model = UdawaneWykrywanie()
+    silnik.rec_model = UdawaneRozpoznawanie()
+    silnik._streams = {}
+
+    reporter = np.zeros(512, np.float32)  # nikt nie jest reporterem
+    for nr in range(6):
+        klatka = np.full((400, 400, 3), 200, np.uint8)
+        klatka[100:220, 100:200] = np.random.randint(0, 255, (120, 100, 3))
+        twarze_na_klatce = silnik.process_frame(klatka, reporter, stream_id="test", fps=30, apply_blur=True)
+        assert len(twarze_na_klatce) == 1, nr
+        assert twarze_na_klatce[0]["censor"]

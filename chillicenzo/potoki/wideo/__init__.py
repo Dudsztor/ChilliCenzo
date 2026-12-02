@@ -1,1 +1,1 @@
-# potok wideo: twarze, sledzenie, tekst i tablice
+# potok wideo: twarze (face_censor_engine.py), tekst i tablice

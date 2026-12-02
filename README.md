@@ -16,6 +16,38 @@ py -3.11 -m venv .venv
 pip install -r requirements-dev.txt
 ```
 
+Modele do przetwarzania (twarze, tekst, mowa):
+
+```bash
+pip install opencv-python insightface faster-whisper spacy
+pip install --no-deps rapidocr_onnxruntime pyclipper shapely PyYAML six
+python -m spacy download pl_core_news_lg
+```
+
+InsightFace i faster-whisper ciągną ze sobą zwykły `onnxruntime`, który nadpisuje wersję na kartę
+graficzną, więc po instalacji trzeba go podmienić (i powtórzyć to po każdej instalacji tych paczek):
+
+```bash
+pip uninstall -y onnxruntime onnxruntime-directml
+pip install onnxruntime-directml
+```
+
+Sprawdzenie: `python -c "import onnxruntime; print(onnxruntime.get_available_providers())"`
+powinno pokazać `DmlExecutionProvider`.
+
+Na komputerze z kartą NVIDIA rozpoznawanie mowy może liczyć na karcie (kilka razy szybciej,
+np. 39 s mowy w ok. 6 s zamiast 45 s). Potrzebne są biblioteki CUDA (ok. 1 GB):
+
+```bash
+pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*"
+```
+
+Bez nich (albo bez karty NVIDIA) mowa jest rozpoznawana na procesorze, w logach widać, gdzie liczy.
+
+Model twarzy (buffalo_l, ok. 280 MB) pobiera się sam przy pierwszym przetwarzaniu do `~/.insightface`,
+a model mowy (Whisper small, ok. 480 MB) do `~/.cache/huggingface`. Do zmiany głosu ffmpeg musi
+mieć filtr `rubberband` (jest w pełnych buildach, np. gyan.dev).
+
 ## Uruchomienie
 
 ```bash

@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 ROLA_OPERATOR = "OPERATOR"
 ROLA_ZATWIERDZAJACY = "ZATWIERDZAJĄCY"
 ROLA_ADMIN = "ADMIN"
+ROLA_ARCHIWUM = "ARCHIWUM"  # tylko ogladanie oryginalow w archiwum
 
 # typy zadan
 TYP_PLIK = "FILE"
@@ -21,6 +22,9 @@ STATUS_PRZETWARZANIE = "PRZETWARZANIE"
 STATUS_DO_AKCEPTACJI = "DO_AKCEPTACJI"
 STATUS_ZAAKCEPTOWANY = "ZAAKCEPTOWANY"
 STATUS_ODRZUCONY = "ODRZUCONY"
+
+# ile najwyzej zdjec (albo wektorow cech) moze miec reporter
+MAKS_ZDJEC_REPORTERA = 15
 
 # co wykrywamy na obrazie
 KLASA_TWARZ = "twarz"
@@ -81,9 +85,7 @@ class UstawieniaZadania:
     przesuniecie_poltonow: float = 4.0
     format_wyjscia: str = "mp4"  # "mp4" albo "mov"
     rozdzielczosc_wyjscia: tuple = None  # np. (1920, 1080), None = taka jak na wejsciu
-    osobny_dzwiek: bool = False  # dodatkowo obraz i MP3 osobno
-    zdjecia_reportera: list = field(default_factory=list)  # od 0 do 5 sciezek do zdjec
-    probka_glosu_reportera: str = None  # sciezka do pliku z glosem
+    zdjecia_reportera: list = field(default_factory=list)  # od 0 do MAKS_ZDJEC_REPORTERA sciezek do zdjec
 
     # sprawdzenie warunkow z DIW, zwraca liste bledow (pusta lista = wszystko ok)
     def bledy(self):
@@ -93,9 +95,9 @@ class UstawieniaZadania:
         if not self.rozmazuj_twarze and not self.rozmazuj_tekst and not self.moduluj_glos:
             bledy.append("Wybierz co najmniej jedną opcję: twarze, tekst lub głos.")
 
-        # reporter moze miec najwyzej 5 zdjec
-        if len(self.zdjecia_reportera) > 5:
-            bledy.append("Można dodać najwyżej 5 zdjęć reportera.")
+        # reporter moze miec najwyzej MAKS_ZDJEC_REPORTERA zdjec
+        if len(self.zdjecia_reportera) > MAKS_ZDJEC_REPORTERA:
+            bledy.append(f"Można dodać najwyżej {MAKS_ZDJEC_REPORTERA} zdjęć reportera.")
 
         # tylko mp4 i mov
         if self.format_wyjscia not in ["mp4", "mov"]:
@@ -115,7 +117,7 @@ class UstawieniaZadania:
 class Uzytkownik:
     id: str
     login: str
-    rola: str  # ROLA_OPERATOR, ROLA_ZATWIERDZAJACY albo ROLA_ADMIN
+    rola: str  # ROLA_OPERATOR, ROLA_ZATWIERDZAJACY, ROLA_ADMIN albo ROLA_ARCHIWUM
 
 
 # zly login, haslo, kod 2FA albo zablokowane konto

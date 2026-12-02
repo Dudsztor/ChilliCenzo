@@ -1,25 +1,49 @@
 # obsluga magazynu z filmami
-# UWAGA: na razie lista w pliku json i filmy bez szyfrowania,
-# w Etapie 1 zamieniamy to na baze SQLite i szyfrowanie AES-256
+# filmy, dzwiek i lista filmow sa zaszyfrowane AES-256 (szyfrowanie.py), nic nie lezy na dysku jawnie
+# jawne kopie robimy tylko na czas przetwarzania albo ogladania, w folderze "tymczasowe",
+# i usuwamy je zaraz potem (a na starcie programu czyscimy caly folder)
+# UWAGA: lista jest na razie w pliku json, w Etapie 1 zamieniamy ja na baze SQLite
 
 import json
+import logging
 import os
-import shutil
+import threading
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
 
-from chillicenzo.kontrakty import STATUS_OCZEKUJE
-from chillicenzo.potoki.ffmpeg import BladFilmu, odczytaj_film
+from chillicenzo.dane import szyfrowanie
+from chillicenzo.kontrakty import STATUS_OCZEKUJE, STATUS_PRZETWARZANIE
+from chillicenzo.potoki.ffmpeg import BladFilmu, ma_dzwiek, odczytaj_film
 
 # wymagania z DIW
 DOZWOLONE_ROZSZERZENIA = [".mp4", ".mov"]
 DOZWOLONE_KODEKI = {"h264": "H.264", "hevc": "H.265"}  # nazwa z ffprobe -> ladna nazwa
 MAKS_DLUGOSC_SEKUNDY = 1800
 
+# osobny dzwiek do filmu
+ROZSZERZENIA_DZWIEKU = [".mp3"]
+
+# retencja oryginalow w archiwum: od 5 sekund do 7 dni
+MIN_RETENCJA = 5
+MAKS_RETENCJA = 7 * 24 * 3600
+DOMYSLNA_RETENCJA = MAKS_RETENCJA
+
 # folder magazyn w glownym folderze projektu (dwa poziomy wyzej niz ten plik)
 FOLDER_MAGAZYNU = Path(__file__).parent.parent.parent / "magazyn"
 NAZWA_LISTY = "filmy.json"
+NAZWA_USTAWIEN = "ustawienia.json"
+FOLDER_TYMCZASOWY = "tymczasowe"
+
+# pliki filmow i dzwieku w magazynie (po tym poznajemy niedokonczone pliki przy naprawie)
+ROZSZERZENIA_PLIKOW = [".mp4", ".mkv", ".mov", ".avi", ".webm", ".mp3", ".m4a"]
+
+# jedna blokada na liste: zmieniaja ja watek przetwarzania, wgrywania i retencja w oknie
+# RLock, bo jedna funkcja z blokada wola druga (np. wgraj_film -> zapisz_liste)
+blokada = threading.RLock()
+
+log = logging.getLogger(__name__)
 
 
 # wlasny blad, jak cos jest nie tak z magazynem (np. zepsuta lista albo brak miejsca)
@@ -48,6 +72,17 @@ def sprawdz_film(sciezka):
     return info
 
 
+# sprawdzenie pliku MP3
+def sprawdz_dzwiek(sciezka):
+    sciezka = Path(sciezka)
+    if sciezka.suffix.lower() not in ROZSZERZENIA_DZWIEKU:
+        raise BladFilmu("Dźwięk musi być w pliku MP3.")
+    if not sciezka.exists():
+        raise BladFilmu("Nie ma takiego pliku dźwięku.")
+    if not ma_dzwiek(sciezka):
+        raise BladFilmu("W pliku MP3 nie ma dźwięku.")
+
+
 # wczytanie listy filmow z pliku
 def wczytaj_liste(folder=FOLDER_MAGAZYNU):
     plik = Path(folder) / NAZWA_LISTY
@@ -58,8 +93,8 @@ def wczytaj_liste(folder=FOLDER_MAGAZYNU):
 
     # jak plik jest zepsuty to zglaszamy blad, zeby go potem nie nadpisac i nie stracic listy
     try:
-        filmy = json.loads(plik.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as blad:
+        filmy = szyfrowanie.wczytaj_json(plik)
+    except (OSError, ValueError, szyfrowanie.BladSzyfrowania) as blad:
         raise BladMagazynu(f"Lista filmów ({plik}) jest uszkodzona: {blad}")
 
     # w pliku musi byc lista
@@ -68,16 +103,27 @@ def wczytaj_liste(folder=FOLDER_MAGAZYNU):
     return filmy
 
 
-# zapisanie listy filmow do pliku
+# zapisanie listy filmow do pliku (zaszyfrowanej)
 def zapisz_liste(filmy, folder=FOLDER_MAGAZYNU):
-    plik = Path(folder) / NAZWA_LISTY
-    tymczasowy = Path(folder) / (NAZWA_LISTY + ".tmp")
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    with blokada:
+        szyfrowanie.zapisz_json(folder / NAZWA_LISTY, filmy)
 
-    # najpierw zapisujemy do pliku tymczasowego, a potem podmieniamy
-    # dzieki temu jak program sie wywali w trakcie zapisu, to stara lista zostaje cala
-    # ensure_ascii=False zeby polskie znaki byly normalne w pliku
-    tymczasowy.write_text(json.dumps(filmy, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tymczasowy, plik)
+
+# skopiowanie pliku do magazynu od razu w postaci zaszyfrowanej, zwraca nowa nazwe
+def zaszyfruj_do_magazynu(sciezka, folder):
+    folder = Path(folder)
+    # losowa nazwa, zeby dwa pliki o tej samej nazwie sie nie nadpisaly
+    nowa_nazwa = uuid.uuid4().hex + Path(sciezka).suffix.lower()
+    try:
+        folder.mkdir(parents=True, exist_ok=True)  # tworzymy folder jak go nie ma
+        szyfrowanie.zaszyfruj_plik(sciezka, folder / nowa_nazwa)
+    except (OSError, szyfrowanie.BladSzyfrowania) as blad:
+        # np. brak miejsca na dysku, usuwamy niedokonczona kopie
+        (folder / nowa_nazwa).unlink(missing_ok=True)
+        raise BladMagazynu(f"Nie udało się zapisać pliku w magazynie: {blad}")
+    return nowa_nazwa
 
 
 # wgrywanie filmu
@@ -89,19 +135,10 @@ def wgraj_film(sciezka, folder=FOLDER_MAGAZYNU):
     info = sprawdz_film(sciezka)
 
     # i czy lista nie jest zepsuta, zanim cokolwiek skopiujemy
-    filmy = wczytaj_liste(folder)
+    wczytaj_liste(folder)
 
-    # losowa nazwa, zeby dwa filmy o tej samej nazwie sie nie nadpisaly
-    nowa_nazwa = uuid.uuid4().hex + sciezka.suffix.lower()
-
-    # kopiujemy film do magazynu (oryginal zostaje tam gdzie byl)
-    try:
-        folder.mkdir(parents=True, exist_ok=True)  # tworzymy folder jak go nie ma
-        shutil.copy(sciezka, folder / nowa_nazwa)
-    except OSError as blad:
-        # np. brak miejsca na dysku, usuwamy niedokonczona kopie
-        (folder / nowa_nazwa).unlink(missing_ok=True)
-        raise BladMagazynu(f"Nie udało się skopiować filmu: {blad}")
+    # szyfrujemy film do magazynu (oryginal zostaje tam gdzie byl)
+    nowa_nazwa = zaszyfruj_do_magazynu(sciezka, folder)
 
     # dane filmu ktore zapisujemy na liscie
     film = {
@@ -112,26 +149,301 @@ def wgraj_film(sciezka, folder=FOLDER_MAGAZYNU):
         "kodek": DOZWOLONE_KODEKI[info["kodek"]],
         "status": STATUS_OCZEKUJE,  # nowy film czeka na przetworzenie
         "dodano": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "dodano_czas": time.time(),  # dokladny czas do retencji (co do sekundy)
+        "rozmiar": sciezka.stat().st_size,  # w bajtach, do statystyk
     }
 
-    # dopisujemy film do listy i zapisujemy
-    filmy.append(film)
-    zapisz_liste(filmy, folder)
+    # dopisujemy film do listy i zapisujemy (liste czytamy jeszcze raz, bo w tym czasie mogla sie zmienic)
+    with blokada:
+        filmy = wczytaj_liste(folder)
+        filmy.append(film)
+        zapisz_liste(filmy, folder)
     return film
+
+
+# dolaczenie dzwieku z pliku MP3 do filmu, ktory juz jest w magazynie
+# obraz bedzie z filmu, a dzwiek z MP3; None = bez osobnego dzwieku (z filmu)
+def ustaw_dzwiek(nazwa_pliku, sciezka_mp3, folder=FOLDER_MAGAZYNU):
+    folder = Path(folder)
+    nowy = ""
+    nazwa_mp3 = ""
+    if sciezka_mp3:
+        sprawdz_dzwiek(sciezka_mp3)
+        nowy = zaszyfruj_do_magazynu(sciezka_mp3, folder)
+        nazwa_mp3 = Path(sciezka_mp3).name
+
+    with blokada:
+        filmy = wczytaj_liste(folder)
+        for film in filmy:
+            if film["plik"] == nazwa_pliku:
+                # stary dzwiek nie jest juz potrzebny
+                if film.get("dzwiek"):
+                    (folder / film["dzwiek"]).unlink(missing_ok=True)
+                film["dzwiek"] = nowy
+                film["nazwa_dzwieku"] = nazwa_mp3
+                zapisz_liste(filmy, folder)
+                return film
+
+    if nowy:
+        (folder / nowy).unlink(missing_ok=True)
+    raise BladMagazynu("Nie ma takiego filmu na liście.")
 
 
 # usuwanie filmu
 def usun_film(nazwa_pliku, folder=FOLDER_MAGAZYNU):
     folder = Path(folder)
 
-    # najpierw wczytujemy liste, jak jest zepsuta to nic nie usuwamy
-    # zostawiamy na liscie wszystkie filmy oprocz usunietego
-    filmy = [f for f in wczytaj_liste(folder) if f["plik"] != nazwa_pliku]
+    with blokada:
+        # najpierw wczytujemy liste, jak jest zepsuta to nic nie usuwamy
+        wszystkie = wczytaj_liste(folder)
+        # zostawiamy na liscie wszystkie filmy oprocz usunietego
+        filmy = [f for f in wszystkie if f["plik"] != nazwa_pliku]
 
-    # usuwamy plik z dysku
+        # usuwamy z dysku film, wynik przetwarzania i osobny dzwiek (jak sa)
+        try:
+            (folder / nazwa_pliku).unlink(missing_ok=True)
+            for film in wszystkie:
+                if film["plik"] == nazwa_pliku:
+                    for pole in ["wynik", "dzwiek"]:
+                        if film.get(pole):
+                            (folder / film[pole]).unlink(missing_ok=True)
+        except PermissionError:
+            # na Windows nie da sie usunac pliku otwartego w innym programie
+            raise BladMagazynu("Plik filmu jest otwarty w innym programie (np. w odtwarzaczu). "
+                               "Zamknij ten program i spróbuj jeszcze raz.")
+        except OSError as blad:
+            raise BladMagazynu(f"Nie udało się usunąć pliku: {blad}")
+
+        zapisz_liste(filmy, folder)
+
+
+# zmiana danych filmu na liscie, np. statusu: zmien_film(plik, status="PRZETWARZANIE")
+def zmien_film(nazwa_pliku, folder=FOLDER_MAGAZYNU, **zmiany):
+    with blokada:
+        filmy = wczytaj_liste(folder)
+        for film in filmy:
+            if film["plik"] == nazwa_pliku:
+                film.update(zmiany)
+                zapisz_liste(filmy, folder)
+                return film
+    raise BladMagazynu("Nie ma takiego filmu na liście.")
+
+
+# ---------- jawne kopie na czas przetwarzania i ogladania ----------
+
+# odszyfrowanie pliku z magazynu do folderu tymczasowego, zwraca sciezke kopii
+# kopie trzeba potem usunac (usun_kopie), na starcie programu i tak czyscimy caly folder
+def odszyfruj_kopie(nazwa_pliku, folder=FOLDER_MAGAZYNU):
+    folder = Path(folder)
+    zrodlo = folder / nazwa_pliku
+    if not zrodlo.exists():
+        raise BladMagazynu("Pliku nie ma już w magazynie (mógł zostać usunięty przez retencję).")
+    tymczasowe = folder / FOLDER_TYMCZASOWY
+    tymczasowe.mkdir(parents=True, exist_ok=True)
+    kopia = tymczasowe / (uuid.uuid4().hex + Path(nazwa_pliku).suffix)
     try:
-        (folder / nazwa_pliku).unlink(missing_ok=True)
-    except OSError as blad:
-        raise BladMagazynu(f"Nie udało się usunąć pliku: {blad}")
+        szyfrowanie.odszyfruj_plik(zrodlo, kopia)
+    except (OSError, szyfrowanie.BladSzyfrowania) as blad:
+        kopia.unlink(missing_ok=True)
+        raise BladMagazynu(f"Nie udało się odszyfrować pliku: {blad}")
+    return kopia
 
+
+# odszyfrowanie dowolnego pliku (np. zdjecia reportera, podanego pelna sciezka)
+# niezaszyfrowany plik zwracamy bez zmian, wtedy niczego potem nie usuwamy
+def odszyfruj_sciezke(sciezka, folder=FOLDER_MAGAZYNU):
+    sciezka = Path(sciezka)
+    if not szyfrowanie.czy_zaszyfrowany(sciezka):
+        return sciezka, False
+    tymczasowe = Path(folder) / FOLDER_TYMCZASOWY
+    tymczasowe.mkdir(parents=True, exist_ok=True)
+    kopia = tymczasowe / (uuid.uuid4().hex + sciezka.suffix)
+    try:
+        szyfrowanie.odszyfruj_plik(sciezka, kopia)
+    except (OSError, szyfrowanie.BladSzyfrowania) as blad:
+        kopia.unlink(missing_ok=True)
+        raise BladMagazynu(f"Nie udało się odszyfrować pliku {sciezka.name}: {blad}")
+    return kopia, True
+
+
+# zapisanie odszyfrowanego pliku w miejscu wybranym przez uzytkownika (np. zaakceptowany wynik)
+def eksportuj(nazwa_pliku, cel, folder=FOLDER_MAGAZYNU):
+    try:
+        szyfrowanie.odszyfruj_plik(Path(folder) / nazwa_pliku, cel)
+    except (OSError, szyfrowanie.BladSzyfrowania) as blad:
+        Path(cel).unlink(missing_ok=True)
+        raise BladMagazynu(f"Nie udało się zapisać pliku: {blad}")
+
+
+# usuniecie jawnej kopii (bledy tylko do logow, i tak usunie ja czyszczenie na starcie)
+def usun_kopie(sciezka):
+    if sciezka is None:
+        return
+    try:
+        Path(sciezka).unlink(missing_ok=True)
+    except OSError:
+        log.warning("Nie udalo sie usunac kopii %s", Path(sciezka).name)
+
+
+# usuniecie wszystkich jawnych kopii (na starcie programu)
+def wyczysc_tymczasowe(folder=FOLDER_MAGAZYNU):
+    tymczasowe = Path(folder) / FOLDER_TYMCZASOWY
+    if not tymczasowe.exists():
+        return
+    for plik in tymczasowe.iterdir():
+        usun_kopie(plik)
+
+
+# zaszyfrowanie gotowego wyniku: jawny plik z folderu tymczasowego -> magazyn, jawny plik usuwamy
+def zaszyfruj_wynik(jawny, nazwa_wyniku, folder=FOLDER_MAGAZYNU):
+    folder = Path(folder)
+    try:
+        szyfrowanie.zaszyfruj_plik(jawny, folder / nazwa_wyniku)
+    except (OSError, szyfrowanie.BladSzyfrowania) as blad:
+        (folder / nazwa_wyniku).unlink(missing_ok=True)
+        raise BladMagazynu(f"Nie udało się zaszyfrować wyniku: {blad}")
+    finally:
+        usun_kopie(jawny)
+
+
+# ---------- retencja ----------
+
+# wczytanie ustawien (jak nie ma pliku albo jest zepsuty, to domyslne)
+def wczytaj_ustawienia(folder=FOLDER_MAGAZYNU):
+    plik = Path(folder) / NAZWA_USTAWIEN
+    ustawienia = {"retencja": DOMYSLNA_RETENCJA}
+    if plik.exists():
+        try:
+            ustawienia.update(json.loads(plik.read_text(encoding="utf-8")))
+        except (OSError, TypeError, ValueError):
+            log.warning("Plik ustawien jest uszkodzony, uzywam domyslnych")
+    return ustawienia
+
+
+# czas retencji w sekundach (zawsze w dozwolonych granicach)
+def wczytaj_retencje(folder=FOLDER_MAGAZYNU):
+    try:
+        sekundy = int(wczytaj_ustawienia(folder)["retencja"])
+    except (TypeError, ValueError):
+        sekundy = DOMYSLNA_RETENCJA
+    return min(MAKS_RETENCJA, max(MIN_RETENCJA, sekundy))
+
+
+# zapis czasu retencji (w ustawieniach nie ma danych osobowych, wiec bez szyfrowania)
+def zapisz_retencje(sekundy, folder=FOLDER_MAGAZYNU):
+    if sekundy < MIN_RETENCJA or sekundy > MAKS_RETENCJA:
+        raise BladMagazynu("Czas przechowywania musi wynosić od 5 sekund do 7 dni.")
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    ustawienia = wczytaj_ustawienia(folder)
+    ustawienia["retencja"] = int(sekundy)
+    tymczasowy = folder / (NAZWA_USTAWIEN + ".tmp")
+    tymczasowy.write_text(json.dumps(ustawienia, indent=2), encoding="utf-8")
+    os.replace(tymczasowy, folder / NAZWA_USTAWIEN)
+
+
+# kiedy film zostal dodany (sekundy od 1970), starsze wpisy maja tylko date co do minuty
+def czas_dodania(film):
+    if film.get("dodano_czas"):
+        return film["dodano_czas"]
+    try:
+        return datetime.strptime(film["dodano"], "%Y-%m-%d %H:%M").timestamp()
+    except (KeyError, ValueError):
+        return time.time()
+
+
+# usuniecie oryginalow (i osobnego dzwieku) starszych niz czas retencji
+# wynik przetwarzania zostaje, a film dostaje znacznik "oryginal_usuniety"
+# filmu, ktory sie wlasnie przetwarza, nie ruszamy (usuniemy go przy nastepnym sprawdzeniu)
+# zwraca ile oryginalow usunieto
+def usun_stare(folder=FOLDER_MAGAZYNU, teraz=None):
+    folder = Path(folder)
+    if not (folder / NAZWA_LISTY).exists():
+        return 0
+    if teraz is None:
+        teraz = time.time()
+    retencja = wczytaj_retencje(folder)
+    usuniete = 0
+
+    with blokada:
+        filmy = wczytaj_liste(folder)
+        for film in filmy:
+            if film.get("oryginal_usuniety") or film.get("status") == STATUS_PRZETWARZANIE:
+                continue
+            if teraz - czas_dodania(film) < retencja:
+                continue
+            try:
+                (folder / film["plik"]).unlink(missing_ok=True)
+                if film.get("dzwiek"):
+                    (folder / film["dzwiek"]).unlink(missing_ok=True)
+            except OSError:
+                log.exception("Retencja: nie udalo sie usunac %s", film["plik"])
+                continue
+            film["oryginal_usuniety"] = True
+            film["dzwiek"] = ""
+            usuniete += 1
+            log.info("Retencja: usunieto oryginal %s", film["plik"])
+        if usuniete:
+            zapisz_liste(filmy, folder)
+    return usuniete
+
+
+# ---------- start programu ----------
+
+# zaszyfrowanie plikow sprzed szyfrowania (filmy, wyniki i lista w starej, jawnej postaci)
+def zaszyfruj_stare_pliki(folder=FOLDER_MAGAZYNU):
+    folder = Path(folder)
+    if not folder.exists():
+        return
+    for plik in list(folder.iterdir()):
+        if not plik.is_file() or plik.suffix.lower() not in ROZSZERZENIA_PLIKOW:
+            continue
+        if szyfrowanie.czy_zaszyfrowany(plik):
+            continue
+        log.info("Szyfrowanie starego pliku %s", plik.name)
+        try:
+            szyfrowanie.zaszyfruj_w_miejscu(plik)
+        except (OSError, szyfrowanie.BladSzyfrowania):
+            log.exception("Nie udalo sie zaszyfrowac %s", plik.name)
+    # lista: odczyt rozumie stara postac, a zapis zawsze szyfruje
+    lista = folder / NAZWA_LISTY
+    if lista.exists() and not szyfrowanie.czy_zaszyfrowany(lista):
+        zapisz_liste(wczytaj_liste(folder), folder)
+
+
+# naprawa po przerwanym przetwarzaniu (np. program zamkniety przez konsole albo menedzer zadan)
+# wywolujemy na starcie programu, kiedy na pewno nic sie nie przetwarza
+# film wraca do kolejki, a niedokonczone wyniki (pliki, ktorych nie ma na liscie) usuwamy
+def napraw_po_przerwaniu(folder=FOLDER_MAGAZYNU):
+    folder = Path(folder)
+    # jawne kopie z poprzedniego uruchomienia nie moga zostac na dysku
+    wyczysc_tymczasowe(folder)
+    if not (folder / NAZWA_LISTY).exists():
+        return
+    filmy = wczytaj_liste(folder)
+
+    for film in filmy:
+        if film.get("status") == STATUS_PRZETWARZANIE:
+            log.warning("Film %s zostal w trakcie przetwarzania, wraca do kolejki", film["plik"])
+            film["status"] = STATUS_OCZEKUJE
+            film["blad"] = "Przetwarzanie zostało przerwane (program został zamknięty). Uruchom je jeszcze raz."
+            film["wynik"] = ""
     zapisz_liste(filmy, folder)
+
+    # pliki uzywane przez liste: oryginaly, wyniki i osobny dzwiek
+    uzywane = set()
+    for film in filmy:
+        uzywane.add(film["plik"])
+        for pole in ["wynik", "dzwiek"]:
+            if film.get(pole):
+                uzywane.add(film[pole])
+    for plik in folder.iterdir():
+        if not plik.is_file() or plik.name in uzywane:
+            continue
+        if plik.suffix.lower() not in ROZSZERZENIA_PLIKOW:
+            continue
+        log.warning("Usuwam niedokonczony plik %s", plik.name)
+        try:
+            plik.unlink()
+        except OSError:
+            log.exception("Nie udalo sie usunac %s", plik.name)

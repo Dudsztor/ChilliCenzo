@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 
 from chillicenzo.kontrakty import (
-    ROLA_ADMIN, ROLA_OPERATOR, ROLA_ZATWIERDZAJACY,
+    ROLA_ADMIN, ROLA_ARCHIWUM,
     BladLogowania, Detektor, Magazyn, Przedzial, SledzonyObiekt, Slowo, Tracker,
     Transkrypcja, Uwierzytelnianie, Uzytkownik, WykrywaczDanychOsobowych,
 )
@@ -74,17 +74,17 @@ class AtrapaMagazynu(Magazyn):
         (self.folder / id_pliku).unlink(missing_ok=True)
 
 
-# wpuszcza kazdego z kodem 2FA "000000", rola zalezy od loginu
+# sa dwa konta, oba z dowolnym haslem i kodem 2FA "000000":
+# "admin" konfiguruje wszystko, "archiwum" moze tylko ogladac oryginaly w archiwum
+KONTA = {"admin": ROLA_ADMIN, "archiwum": ROLA_ARCHIWUM}
+
+
 class AtrapaUwierzytelniania(Uwierzytelnianie):
     def zaloguj(self, login, haslo, kod_2fa):
+        if login not in KONTA:
+            raise BladLogowania("Nie ma takiego konta.")
+
         if kod_2fa != "000000":
             raise BladLogowania("Niepoprawny kod 2FA.")
 
-        if login == "admin":
-            rola = ROLA_ADMIN
-        elif login == "zatwierdzajacy":
-            rola = ROLA_ZATWIERDZAJACY
-        else:
-            rola = ROLA_OPERATOR
-
-        return Uzytkownik(id=login, login=login, rola=rola)
+        return Uzytkownik(id=login, login=login, rola=KONTA[login])

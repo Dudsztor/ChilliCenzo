@@ -1,5 +1,7 @@
 # zakladka "Zadania": lista filmow i ich statusow, wgrywanie i usuwanie
 
+from pathlib import Path
+
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import (
     QFileDialog, QHBoxLayout, QLabel, QMessageBox, QProgressBar,
@@ -7,7 +9,7 @@ from PySide6.QtWidgets import (
 )
 
 from chillicenzo.dane import magazyn
-from chillicenzo.kontrakty import STATUS_OCZEKUJE
+from chillicenzo.kontrakty import STATUS_OCZEKUJE, STATUS_PRZETWARZANIE, STATUS_ZAAKCEPTOWANY
 from chillicenzo.potoki.ffmpeg import BladFilmu
 
 # naglowki kolumn w tabeli
@@ -42,6 +44,9 @@ class ZakladkaZadania(QWidget):
         self.przycisk_wgraj.clicked.connect(self.wgraj)  # po kliknieciu odpala sie wgraj()
         self.przycisk_usun = QPushButton("Usuń zaznaczony")
         self.przycisk_usun.clicked.connect(self.usun)
+        # pobrac mozna tylko zaakceptowany film (WF-14)
+        self.przycisk_zapisz = QPushButton("Zapisz wynik…")
+        self.przycisk_zapisz.clicked.connect(self.zapisz_wynik)
 
         # pasek postepu, widoczny tylko podczas wgrywania
         # zakres 0-0 = pasek "w ruchu", bo nie wiemy ile procent juz jest
@@ -65,6 +70,7 @@ class ZakladkaZadania(QWidget):
         przyciski = QHBoxLayout()
         przyciski.addWidget(self.przycisk_wgraj)
         przyciski.addWidget(self.przycisk_usun)
+        przyciski.addWidget(self.przycisk_zapisz)
         przyciski.addWidget(self.napis_wgrywania)
         przyciski.addWidget(self.pasek)
         przyciski.addStretch()  # dosuwa przyciski do lewej
@@ -161,6 +167,11 @@ class ZakladkaZadania(QWidget):
 
         film = self.filmy[zaznaczone[0].row()]
 
+        # filmu w trakcie przetwarzania nie usuwamy, bo potok wlasnie go czyta
+        if film.get("status") == STATUS_PRZETWARZANIE:
+            QMessageBox.information(self, "Trwa przetwarzanie", "Tego filmu nie można teraz usunąć.")
+            return
+
         # pytamy czy na pewno usunac
         odpowiedz = QMessageBox.question(
             self, "Usunąć film?", f"Czy na pewno usunąć „{film['nazwa']}”?"
@@ -174,3 +185,28 @@ class ZakladkaZadania(QWidget):
             QMessageBox.warning(self, "Nie można usunąć filmu", str(blad))
 
         self.odswiez_tabele()
+
+    # zapisanie zaakceptowanego wyniku w wybranym miejscu
+    def zapisz_wynik(self):
+        zaznaczone = self.tabela.selectionModel().selectedRows()
+        if not zaznaczone:
+            return
+        film = self.filmy[zaznaczone[0].row()]
+
+        if film.get("status") != STATUS_ZAAKCEPTOWANY or not film.get("wynik"):
+            QMessageBox.information(self, "Film niezaakceptowany",
+                                    "Wynik można zapisać dopiero po akceptacji filmu.")
+            return
+
+        # proponujemy nazwe: oryginalna nazwa + "_ocenzurowany" i rozszerzenie wyniku
+        rozszerzenie = Path(film["wynik"]).suffix
+        propozycja = Path(film["nazwa"]).stem + "_ocenzurowany" + rozszerzenie
+        sciezka, _ = QFileDialog.getSaveFileName(self, "Zapisz wynik", propozycja, f"Film (*{rozszerzenie})")
+        if not sciezka:
+            return
+
+        # wynik w magazynie jest zaszyfrowany, uzytkownik dostaje zwykly film
+        try:
+            magazyn.eksportuj(film["wynik"], sciezka)
+        except magazyn.BladMagazynu as blad:
+            QMessageBox.warning(self, "Nie można zapisać wyniku", str(blad))

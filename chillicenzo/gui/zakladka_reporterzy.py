@@ -1,0 +1,108 @@
+# zakladka "Reporterzy": lista osob z mikrofonem, ktorych nie rozmazujemy (WF-06)
+
+from pathlib import Path
+
+from PySide6.QtWidgets import (
+    QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QMessageBox, QPushButton, QVBoxLayout, QWidget,
+)
+
+from chillicenzo.dane import reporterzy
+from chillicenzo.dane.magazyn import BladMagazynu
+from chillicenzo.kontrakty import MAKS_ZDJEC_REPORTERA
+
+
+# filtr w okienku wyboru plikow, np. "*.jpg *.jpeg *.png"
+def wzorce(rozszerzenia):
+    return " ".join("*" + rozszerzenie for rozszerzenie in rozszerzenia)
+
+
+# filtry w okienku wyboru plikow, drugi pokazuje wszystkie pliki
+FILTR_PLIKOW = f"Zdjęcia ({wzorce(reporterzy.ROZSZERZENIA_ZDJEC)});;Wszystkie pliki (*)"
+
+
+class ZakladkaReporterzy(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.lista_reporterow = []
+        self.pliki = []  # pliki wybrane dla nowego reportera
+
+        # --- lista ---
+        self.lista = QListWidget()
+        self.lista.setAccessibleName("Lista reporterów")
+        przycisk_usun = QPushButton("Usuń zaznaczonego")
+        przycisk_usun.clicked.connect(self.usun)
+
+        # --- dodawanie ---
+        self.pole_nazwa = QLineEdit()
+        self.pole_nazwa.setAccessibleName("Nazwa reportera")
+        self.napis_plikow = QLabel("brak")
+        self.napis_plikow.setWordWrap(True)
+        przycisk_pliki = QPushButton("Wybierz…")
+        przycisk_pliki.setAccessibleName(f"Wybierz od 1 do {MAKS_ZDJEC_REPORTERA} zdjęć reportera")
+        przycisk_pliki.clicked.connect(self.wybierz_pliki)
+        wiersz_plikow = QHBoxLayout()
+        wiersz_plikow.addWidget(self.napis_plikow, 1)
+        wiersz_plikow.addWidget(przycisk_pliki)
+        przycisk_dodaj = QPushButton("Dodaj reportera")
+        przycisk_dodaj.clicked.connect(self.dodaj)
+
+        formularz = QFormLayout()
+        formularz.addRow("&Nazwa:", self.pole_nazwa)
+        formularz.addRow(f"Zdjęcia twarzy (1–{MAKS_ZDJEC_REPORTERA}):", wiersz_plikow)
+        formularz.addRow(przycisk_dodaj)
+        grupa = QGroupBox("Nowy reporter")
+        grupa.setLayout(formularz)
+
+        uklad = QVBoxLayout(self)
+        uklad.addWidget(QLabel("Twarze tych osób nie są rozmazywane, jeśli wybierzesz je w nowym zadaniu."))
+        uklad.addWidget(self.lista)
+        uklad.addWidget(przycisk_usun)
+        uklad.addWidget(grupa)
+
+        self.odswiez()
+
+    # wczytanie listy na nowo
+    def odswiez(self):
+        try:
+            self.lista_reporterow = reporterzy.wczytaj_reporterow()
+        except BladMagazynu as blad:
+            self.lista_reporterow = []
+            QMessageBox.warning(self, "Nie można wczytać reporterów", str(blad))
+
+        self.lista.clear()
+        for reporter in self.lista_reporterow:
+            self.lista.addItem(f"{reporter['nazwa']} ({len(reporter['pliki'])} plików)")
+
+    def wybierz_pliki(self):
+        sciezki, _ = QFileDialog.getOpenFileNames(self, "Wybierz zdjęcia reportera", "", FILTR_PLIKOW)
+        if not sciezki:
+            return
+        self.pliki = sciezki
+        self.napis_plikow.setText(", ".join(Path(sciezka).name for sciezka in sciezki))
+
+    def dodaj(self):
+        try:
+            reporterzy.dodaj_reportera(self.pole_nazwa.text(), self.pliki)
+        except BladMagazynu as blad:
+            QMessageBox.warning(self, "Nie można dodać reportera", str(blad))
+            return
+
+        # czyscimy formularz
+        self.pole_nazwa.clear()
+        self.pliki = []
+        self.napis_plikow.setText("brak")
+        self.odswiez()
+
+    def usun(self):
+        wiersz = self.lista.currentRow()
+        if wiersz < 0:
+            return
+        reporter = self.lista_reporterow[wiersz]
+        odpowiedz = QMessageBox.question(
+            self, "Usunąć reportera?", f"Czy na pewno usunąć „{reporter['nazwa']}” razem z jego zdjęciami?"
+        )
+        if odpowiedz != QMessageBox.Yes:
+            return
+        reporterzy.usun_reportera(reporter["id"])
+        self.odswiez()

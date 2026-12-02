@@ -1,0 +1,293 @@
+import cv2
+import numpy as np
+import onnxruntime as ort
+from insightface.app import FaceAnalysis
+from insightface.utils import face_align
+
+# o tyle mnozymy predkosc zgubionej twarzy przy kazdym kroku (0.5 = szybko staje w miejscu)
+TLUMIENIE_ZGUBIONEJ = 0.5
+# przez ile sekund po zgubieniu dalej rozmazujemy twarz w przewidzianym miejscu
+SEKUNDY_ZGUBIONEJ = 1.0
+# zgubiona twarz trzymamy tylko, jesli byla wykryta co najmniej tyle razy
+MIN_WYKRYC = 2
+
+
+class FaceTracker:
+    """Lekki tracker IoU z predykcją przesunięcia w czystym NumPy."""
+    # max_lost_blur = przez tyle wykryc oddajemy tez zgubiona twarz (w przewidzianym miejscu),
+    # zeby jedno nieudane wykrycie (profil, ruch, zasloniecie) nie zostawialo twarzy bez rozmycia
+    def __init__(self, iou_thresh=0.15, max_lost=30, max_lost_blur=15):
+        self.iou_thresh = iou_thresh
+        self.max_lost = max_lost
+        self.max_lost_blur = max_lost_blur
+        self.next_id = 1
+        self.tracks = {}
+
+    @staticmethod
+    def _iou(a, b):
+        x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+        x2, y2 = min(a[2], b[2]), min(a[3], b[3])
+        inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+        area_a = (a[2] - a[0]) * (a[3] - a[1])
+        area_b = (b[2] - b[0]) * (b[3] - b[1])
+        return inter / (area_a + area_b - inter + 1e-6)
+
+    def update(self, boxes, kpss):
+        predicted = {tid: t["box"] + t["vel"] for tid, t in self.tracks.items()}
+        results = []
+        used_tids = set()
+
+        for box, kps in zip(boxes, kpss):
+            best_iou, best_tid = 0.0, None
+            for tid, pred_box in predicted.items():
+                if tid in used_tids:
+                    continue
+                score = self._iou(box, pred_box)
+                if score > best_iou:
+                    best_iou, best_tid = score, tid
+
+            if best_iou >= self.iou_thresh and best_tid is not None:
+                prev_box = self.tracks[best_tid]["box"]
+                vel = 0.5 * (box - prev_box) + 0.5 * self.tracks[best_tid]["vel"]
+                hits = self.tracks[best_tid].get("hits", 1) + 1
+                self.tracks[best_tid] = {"box": box.copy(), "vel": vel, "lost": 0, "hits": hits}
+                used_tids.add(best_tid)
+                results.append((best_tid, box, kps))
+            else:
+                tid = self.next_id
+                self.next_id += 1
+                self.tracks[tid] = {
+                    "box": box.copy(),
+                    "vel": np.zeros(4, dtype=np.float32),
+                    "lost": 0,
+                    "hits": 1,  # w ilu wykryciach byla ta twarz
+                }
+                used_tids.add(tid)
+                results.append((tid, box, kps))
+
+        for tid in list(self.tracks):
+            if tid not in used_tids:
+                self.tracks[tid]["lost"] += 1
+                self.tracks[tid]["box"] += self.tracks[tid]["vel"]
+                # zgubiona twarz zwalnia, zeby ramka nie odjechala daleko od miejsca, gdzie byla
+                self.tracks[tid]["vel"] = self.tracks[tid]["vel"] * TLUMIENIE_ZGUBIONEJ
+                if self.tracks[tid]["lost"] > self.max_lost:
+                    del self.tracks[tid]
+                elif self.trzymaj_zgubiona(self.tracks[tid]):
+                    # dalej rozmazujemy (bez punktow twarzy, wiec bez sprawdzania reportera)
+                    results.append((tid, self.tracks[tid]["box"].copy(), None))
+
+        return results
+
+    # czy zgubiona twarz dalej rozmazujemy: tylko niedawno zgubiona i taka, ktora byla wykryta
+    # co najmniej MIN_WYKRYC razy (pojedyncze falszywe wykrycie, np. buzia z nadruku na koszulce,
+    # wisialoby inaczej rozmyte przez cala sekunde)
+    def trzymaj_zgubiona(self, t):
+        return t["lost"] <= self.max_lost_blur and t.get("hits", 1) >= MIN_WYKRYC
+
+    def predict_step(self):
+        results = []
+        for tid, t in self.tracks.items():
+            if t["lost"] == 0:
+                t["box"] = t["box"] + t["vel"]
+                results.append((tid, t["box"], None))
+            elif self.trzymaj_zgubiona(t):
+                # zgubiona niedawno: tez przesuwamy i oddajemy do rozmycia
+                t["box"] = t["box"] + t["vel"]
+                t["vel"] = t["vel"] * TLUMIENIE_ZGUBIONEJ
+                results.append((tid, t["box"], None))
+        return results
+
+
+class FaceCensorEngine:
+    """
+    Moduł detekcji i selektywnej cenzury twarzy gotowy pod integrację z brokerem.
+    Obsługuje wiele niezależnych strumieni (stream_id) oraz weryfikację tożsamości.
+    """
+    def __init__(
+        self,
+        model_pack: str = "buffalo_l",
+        gpu_device_id: int = 1,
+        det_size: tuple[int, int] = (800, 800),
+        det_thresh: float = 0.30,
+        detect_interval: int = 2,
+        similarity_threshold: float = 0.38,
+        reverify_interval: int = 30,
+        bob_lost_tolerance: int = 3,
+        bbox_padding: float = 0.25,
+        censor_policy: str = "except_bob",
+    ):
+        self.detect_interval = detect_interval
+        self.similarity_threshold = similarity_threshold
+        self.reverify_interval = reverify_interval
+        self.bob_lost_tolerance = bob_lost_tolerance
+        self.bbox_padding = bbox_padding
+        self.censor_policy = censor_policy
+
+        det_providers = [("DmlExecutionProvider", {"device_id": gpu_device_id}), "CPUExecutionProvider"]
+        app = FaceAnalysis(name=model_pack, providers=det_providers)
+        app.prepare(ctx_id=gpu_device_id, det_size=det_size)
+
+        self.det_model = app.models["detection"]
+        self.det_model.det_thresh = det_thresh
+
+        so = ort.SessionOptions()
+        so.enable_mem_pattern = False
+        so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        self.det_model.session = ort.InferenceSession(
+            self.det_model.model_file, sess_options=so, providers=det_providers
+        )
+
+        self.rec_model = app.models["recognition"]
+        self.rec_model.session = ort.InferenceSession(
+            self.rec_model.model_file, providers=["CPUExecutionProvider"]
+        )
+
+        self._streams = {}
+
+    def _get_stream_state(self, stream_id: str, fps: float = 30.0) -> dict:
+        if stream_id not in self._streams:
+            self._streams[stream_id] = {
+                "frame_idx": 0,
+                # max_lost_blur liczy wykrycia, a wykrywamy co detect_interval klatek
+                "tracker": FaceTracker(
+                    iou_thresh=0.15, max_lost=int(fps),
+                    max_lost_blur=max(1, int(fps * SEKUNDY_ZGUBIONEJ / self.detect_interval)),
+                ),
+                "memory": {},
+            }
+        return self._streams[stream_id]
+
+    def reset_stream(self, stream_id: str = "default") -> None:
+        """Zwalnia stan trackera dla zakończonego pliku lub rozłączonego RTSP."""
+        self._streams.pop(stream_id, None)
+
+    def compute_embedding(self, bgr_images: list[np.ndarray]) -> np.ndarray:
+        """Generuje uśredniony, znormalizowany wektor 512D ze zdjęć osoby chronionej."""
+        embeddings = []
+        for img in bgr_images:
+            bboxes, kpss = self.det_model.detect(img, max_num=1, metric="default")
+            if bboxes.shape[0] == 0:
+                continue
+            aligned = face_align.norm_crop(img, landmark=kpss[0])
+            emb = self.rec_model.get_feat(aligned).flatten()
+            emb = emb / np.maximum(np.linalg.norm(emb), 1e-6)
+            embeddings.append(emb)
+
+        if not embeddings:
+            raise ValueError("Nie wykryto żadnej twarzy na przekazanych zdjęciach referencyjnych.")
+
+        mean_emb = np.mean(embeddings, axis=0)
+        return (mean_emb / np.maximum(np.linalg.norm(mean_emb), 1e-6)).astype(np.float32)
+
+    @staticmethod
+    def _pad_and_clip(box, img_w: int, img_h: int, pad: float) -> tuple[int, int, int, int]:
+        x1, y1, x2, y2 = box
+        w, h = x2 - x1, y2 - y1
+        px, py = w * pad, h * pad
+        return (
+            max(0, int(x1 - px)),
+            max(0, int(y1 - py)),
+            min(img_w, int(x2 + px)),
+            min(img_h, int(y2 + py)),
+        )
+
+    @staticmethod
+    def apply_pixel_blur(frame: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> None:
+        roi = frame[y1:y2, x1:x2]
+        if roi.size == 0:
+            return
+        h, w = roi.shape[:2]
+        small = cv2.resize(roi, (max(1, w // 12), max(1, h // 12)), interpolation=cv2.INTER_LINEAR)
+        frame[y1:y2, x1:x2] = cv2.resize(small, (w, h), interpolation=cv2.INTER_NEAREST)
+
+    def process_frame(
+        self,
+        frame: np.ndarray,
+        target_embedding: np.ndarray,
+        stream_id: str = "default",
+        fps: float = 30.0,
+        apply_blur: bool = False,
+    ) -> list[dict]:
+        """
+        Przetwarza pojedynczą klatkę BGR.
+        Zwraca listę wykrytych twarzy ze współrzędnymi (piksele i znormalizowane 0..1)
+        oraz flagą `censor`. Jeśli `apply_blur=True`, modyfikuje `frame` w miejscu.
+        """
+        h, w = frame.shape[:2]
+        state_obj = self._get_stream_state(stream_id, fps=fps)
+        frame_idx = state_obj["frame_idx"]
+        tracker = state_obj["tracker"]
+        memory = state_obj["memory"]
+
+        if frame_idx % self.detect_interval == 0:
+            bboxes, kpss = self.det_model.detect(frame, max_num=0, metric="default")
+            boxes = bboxes[:, :4] if bboxes.shape[0] > 0 else np.empty((0, 4), dtype=np.float32)
+            landmarks = kpss if bboxes.shape[0] > 0 else []
+            tracked_faces = tracker.update(boxes, landmarks)
+        else:
+            tracked_faces = tracker.predict_step()
+
+        verify_jobs = []
+        for tid, box, kps in tracked_faces:
+            t_state = memory.get(tid)
+            needs_verify = t_state is None or (frame_idx - t_state["last_verified"]) >= self.reverify_interval
+            if needs_verify and kps is not None:
+                try:
+                    aligned = face_align.norm_crop(frame, landmark=kps)
+                    verify_jobs.append((tid, aligned))
+                except Exception:
+                    pass
+            elif t_state is None:
+                memory[tid] = {"is_bob": False, "score": 0.0, "last_verified": -999, "fail_streak": 1}
+
+        if verify_jobs:
+            crops = [job[1] for job in verify_jobs]
+            embs = self.rec_model.get_feat(crops)
+            norms = np.linalg.norm(embs, axis=1, keepdims=True)
+            embs = embs / np.maximum(norms, 1e-6)
+            scores = np.dot(embs, target_embedding)
+
+            for (tid, _), score in zip(verify_jobs, scores):
+                score = float(score)
+                matched = score >= self.similarity_threshold
+                t_state = memory.get(tid)
+                if t_state is None:
+                    memory[tid] = {
+                        "is_bob": matched,
+                        "score": score,
+                        "last_verified": frame_idx,
+                        "fail_streak": 0 if matched else 1,
+                    }
+                else:
+                    if matched:
+                        t_state["is_bob"] = True
+                        t_state["score"] = score
+                        t_state["fail_streak"] = 0
+                    else:
+                        t_state["fail_streak"] += 1
+                        t_state["score"] = score
+                        if t_state["fail_streak"] >= self.bob_lost_tolerance:
+                            t_state["is_bob"] = False
+                    t_state["last_verified"] = frame_idx
+
+        results = []
+        for tid, box, _ in tracked_faces:
+            current = memory[tid]
+            should_censor = (not current["is_bob"]) if self.censor_policy == "except_bob" else current["is_bob"]
+            x1, y1, x2, y2 = self._pad_and_clip(box, w, h, self.bbox_padding)
+
+            if apply_blur and should_censor:
+                self.apply_pixel_blur(frame, x1, y1, x2, y2)
+
+            results.append({
+                "track_id": int(tid),
+                "bbox": [x1, y1, x2, y2],
+                "bbox_norm": [round(x1 / w, 5), round(y1 / h, 5), round(x2 / w, 5), round(y2 / h, 5)],
+                "is_target": bool(current["is_bob"]),
+                "censor": bool(should_censor),
+                "score": round(float(current["score"]), 4),
+            })
+
+        state_obj["frame_idx"] += 1
+        return results
