@@ -3,9 +3,19 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-if [[ ! -f ".venv/Scripts/python.exe" ]]; then
-    echo "[ChilliCenzo] Pierwsze uruchomienie - konfiguracja srodowiska i modeli..."
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "./instaluj.ps1"
+PY=""
+if [[ -f ".venv/Scripts/python.exe" ]]; then
+    PY="./.venv/Scripts/python.exe"
+elif [[ -f "venv/Scripts/python.exe" ]]; then
+    PY="./venv/Scripts/python.exe"
+elif [[ -f "../venv/Scripts/python.exe" ]]; then
+    PY="../venv/Scripts/python.exe"
 fi
 
-exec ./.venv/Scripts/python.exe app.py "$@"
+if [[ -z "$PY" ]]; then
+    echo "[ChilliCenzo] Pierwsze uruchomienie - konfiguracja srodowiska i modeli..."
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "./instaluj.ps1"
+    PY="./.venv/Scripts/python.exe"
+fi
+
+exec "$PY" app.py "$@"

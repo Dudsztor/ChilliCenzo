@@ -2,13 +2,19 @@
 setlocal
 cd /d "%~dp0"
 
-if exist ".venv\Scripts\python.exe" goto :start
+set "PY="
+if exist ".venv\Scripts\python.exe" set "PY=.venv\Scripts\python.exe"
+if not defined PY if exist "venv\Scripts\python.exe" set "PY=venv\Scripts\python.exe"
+if not defined PY if exist "..\venv\Scripts\python.exe" set "PY=..\venv\Scripts\python.exe"
+if defined PY goto :start
+
 echo [ChilliCenzo] Pierwsze uruchomienie - konfiguracja srodowiska i modeli...
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0instaluj.ps1"
 if errorlevel 1 goto :blad_instalacji
+set "PY=.venv\Scripts\python.exe"
 
 :start
-".venv\Scripts\python.exe" "app.py" %*
+"%PY%" "app.py" %*
 if errorlevel 1 goto :blad_aplikacji
 exit /b 0
 
