@@ -42,6 +42,10 @@ GCC_MSYS = Path("C:/msys64/ucrt64/bin/gcc.exe")
 # bez okienek konsoli dla procesow
 BEZ_OKNA = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+# jak producent dekoduje strumien: "cpu" albo nazwa -hwaccel ffmpeg (d3d11va, cuda)
+# zmienna CHILLICENZO_DEKODOWANIE nadpisuje (np. "cpu", jak karta sprawia klopoty)
+DEKODOWANIE = os.environ.get("CHILLICENZO_DEKODOWANIE", "d3d11va")
+
 # atrapy modeli w procesach (tylko testy): "" = prawdziwe modele, "tak" = atrapy, "blad" = model sie nie wczytuje
 ATRAPY = ""
 
@@ -172,6 +176,15 @@ def czekaj_na_rure(sciezka, procesy, limit_s=30.0):
     raise BladBrokera("Nie udało się otworzyć rury wyjściowej audio na czas.")
 
 
+# czy wynik o rozmiarze docelowa (szer, wys) mozna zrobic od razu w producencie: tylko zmniejszanie
+# i te same proporcje (inaczej zostaje jak bylo: potok liczy oryginal, a skaluje koder)
+def czy_zmniejszyc_w_producencie(szer, wys, docelowa):
+    szer_doc, wys_doc = docelowa
+    if szer_doc % 2 or wys_doc % 2 or szer_doc >= szer or wys_doc >= wys:
+        return False
+    return abs(szer_doc / wys_doc - szer / wys) < 0.01
+
+
 # ---------- caly film ----------
 
 # to samo co dawniej przetworz_film, tylko przez brokera
@@ -201,6 +214,12 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
     # yuv420p wymaga parzystych wymiarow
     szer = szer_raw // 2 * 2
     wys = wys_raw // 2 * 2
+    # mniejszy wynik niz oryginal: zmniejsza juz producent, wiec caly potok liczy mniejsze klatki
+    # (film 4K zapisywany w 1080p to 4 razy mniej danych na kazdym etapie, a ramki i tak trafiaja w wynik)
+    skaluj_w_koderze = ustawienia.rozdzielczosc_wyjscia is not None
+    if skaluj_w_koderze and czy_zmniejszyc_w_producencie(szer, wys, ustawienia.rozdzielczosc_wyjscia):
+        szer, wys = ustawienia.rozdzielczosc_wyjscia
+        skaluj_w_koderze = False
     fps = min(fps_raw, MAKS_FPS)
     dlugosc = dlugosc_filmu if (sciezka_dzwieku is not None and dlugosc_filmu is not None) else None
     zrodlo_dzwieku = sciezka_dzwieku if sciezka_dzwieku is not None else zrodlo_info
@@ -279,7 +298,7 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
         #    wyjscie nigdy nie blokuje sie w oczekiwaniu na pierwszy kawalek z Whispera
         koder = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p",
                  "-s", f"{szer}x{wys}", "-r", f"{fps:.3f}", "-i", "pipe:0", "-map", "0:v:0"]
-        if ustawienia.rozdzielczosc_wyjscia is not None:
+        if skaluj_w_koderze:
             koder += ["-vf", f"scale={ustawienia.rozdzielczosc_wyjscia[0]}:{ustawienia.rozdzielczosc_wyjscia[1]}"]
             koder += ffmpeg.opcje_kodera(*ustawienia.rozdzielczosc_wyjscia)
         else:
@@ -353,7 +372,7 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
         # 6. producent: zaczyna strumien RTSP, jak broker powie, ze wszyscy sa gotowi
         producent = [program("producent"), "--id", id_zadania,
                      "--szerokosc", str(szer), "--wysokosc", str(wys), "--fps", f"{fps:.3f}",
-                     "--audio", "1" if z_mowa else "0", "--port", str(port)]
+                     "--audio", "1" if z_mowa else "0", "--port", str(port), "--dekodowanie", DEKODOWANIE]
         if rtsp_url is not None:
             producent += ["--rtsp-url", str(rtsp_url)]
             if czas_rtsp is not None:
