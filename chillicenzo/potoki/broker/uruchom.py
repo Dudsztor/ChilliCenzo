@@ -8,6 +8,7 @@
 # na koniec dolaczamy dzwiek z oryginalu (albo MP3) z wyciszeniami z procesu mowy i zmiana glosu
 # jak cokolwiek sie nie uda, zabijamy wszystkie procesy i zadanie konczy sie bledem (bez wyniku)
 
+import _winapi
 import json
 import logging
 import os
@@ -23,7 +24,6 @@ import uuid
 from pathlib import Path
 
 from chillicenzo.potoki import ffmpeg
-from chillicenzo.potoki.audio import glos
 
 log = logging.getLogger(__name__)
 
@@ -155,35 +155,72 @@ def czytaj_linijki(strumien, kolejka):
     kolejka.put(None)
 
 
+# czekamy, az proces mowy otworzy serwer rury wyjsciowej audio (przed uruchomieniem kodera ffmpeg)
+def czekaj_na_rure(sciezka, procesy, limit_s=30.0):
+    koniec = time.time() + limit_s
+    while time.time() < koniec:
+        padniety = procesy.padniety(pomijane=("broker",))
+        if padniety is not None:
+            raise BladBrokera(f"Proces {padniety} zakończył się błędem.")
+        try:
+            _winapi.WaitNamedPipe(sciezka, 50)
+            return
+        except FileNotFoundError:
+            time.sleep(0.05)
+        except OSError:
+            return
+    raise BladBrokera("Nie udało się otworzyć rury wyjściowej audio na czas.")
+
+
 # ---------- caly film ----------
 
 # to samo co dawniej przetworz_film, tylko przez brokera
 # wejscie, sciezka_dzwieku (osobny MP3 albo None) i zdjecia_reportera to zwykle (odszyfrowane) pliki
+# rtsp_url = opcjonalny bezposredni strumien RTSP zamiast pliku wejscie
+# wyjscie_rtsp = opcjonalny cel strumieniowy RTSP zamiast pliku wyjscie
 # postep = funkcja z procentem (0-100)
 # zwraca slownik ze statystykami
-def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=None, sciezka_dzwieku=None):
+def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=None, sciezka_dzwieku=None,
+                   rtsp_url=None, wyjscie_rtsp=None, gpu_id=None, chunk_s=3.0, watki_audio=None,
+                   opoznienie_s=6.0, czas_rtsp=None, info_strumienia=None):
     zbuduj_programy()
-    wyjscie = Path(wyjscie)
-    info = ffmpeg.odczytaj_film(wejscie)
+    if wejscie is None and rtsp_url is None:
+        raise BladBrokera("Podaj plik wejściowy albo adres RTSP.")
+    wyjscie = Path(wyjscie) if wyjscie is not None else None
+    zrodlo_info = rtsp_url if rtsp_url is not None else wejscie
+    if info_strumienia is not None:
+        szer_raw, wys_raw, fps_raw, czy_ma_dzwiek = info_strumienia
+        dlugosc_filmu = czas_rtsp
+    else:
+        info = ffmpeg.odczytaj_film(zrodlo_info, wymagaj_dlugosci=(rtsp_url is None))
+        szer_raw, wys_raw, fps_raw, dlugosc_filmu = info["szerokosc"], info["wysokosc"], info["fps"], info["dlugosc"]
+        czy_ma_dzwiek = None
     # yuv420p wymaga parzystych wymiarow
-    szer = info["szerokosc"] // 2 * 2
-    wys = info["wysokosc"] // 2 * 2
-    fps = min(info["fps"], MAKS_FPS)
-    dlugosc = info["dlugosc"] if sciezka_dzwieku is not None else None
-    zrodlo_dzwieku = sciezka_dzwieku if sciezka_dzwieku is not None else wejscie
-    wszystkie_klatki = max(1, int(info["dlugosc"] * fps))
+    szer = szer_raw // 2 * 2
+    wys = wys_raw // 2 * 2
+    fps = min(fps_raw, MAKS_FPS)
+    dlugosc = dlugosc_filmu if (sciezka_dzwieku is not None and dlugosc_filmu is not None) else None
+    zrodlo_dzwieku = sciezka_dzwieku if sciezka_dzwieku is not None else zrodlo_info
+    wszystkie_klatki = max(1, int(dlugosc_filmu * fps)) if dlugosc_filmu is not None else None
     # mowa tylko, jak jest co rozpoznawac
-    z_mowa = ustawienia.moduluj_glos and ffmpeg.ma_dzwiek(zrodlo_dzwieku)
+    if czy_ma_dzwiek is None or sciezka_dzwieku is not None:
+        czy_ma_dzwiek = ffmpeg.ma_dzwiek(zrodlo_dzwieku)
+    z_mowa = ustawienia.moduluj_glos and czy_ma_dzwiek
 
     id_zadania = uuid.uuid4().hex[:12]
     port = wolny_port()
     folder_roboczy = Path(tempfile.mkdtemp(prefix="chillicenzo_broker_"))
     plik_statystyk = folder_roboczy / "statystyki.json"
     plik_mowy = folder_roboczy / "mowa.json"
-    plik_obrazu = wyjscie.with_name(wyjscie.stem + "_obraz" + wyjscie.suffix)
-    plik_dzwieku = wyjscie.with_name(wyjscie.stem + "_dzwiek.m4a")
-    log.info("Broker: film %dx%d, %.2f kl/s, ok. %d klatek, RTSP na porcie %d, twarze=%s, tekst=%s, mowa=%s",
-             szer, wys, fps, wszystkie_klatki, port, ustawienia.rozmazuj_twarze, ustawienia.rozmazuj_tekst, z_mowa)
+    rura_audio = rf"\\.\pipe\chillicenzo_audio_out_{id_zadania}"
+    bez_dolaczania = z_mowa or (wyjscie_rtsp is not None)
+    plik_obrazu = (wyjscie.with_name(wyjscie.stem + "_obraz" + wyjscie.suffix)
+                   if (not bez_dolaczania and wyjscie is not None) else None)
+    opcje_wyjscia = (["-f", "rtsp", "-rtsp_transport", "tcp", str(wyjscie_rtsp)]
+                     if wyjscie_rtsp is not None else [str(wyjscie)])
+    log.info("Broker: film %dx%d, %.2f kl/s, klatek ~%s, RTSP %s, twarze=%s, tekst=%s, mowa=%s",
+             szer, wys, fps, wszystkie_klatki if wszystkie_klatki is not None else "live",
+             rtsp_url or f"port {port}", ustawienia.rozmazuj_twarze, ustawienia.rozmazuj_tekst, z_mowa)
 
     procesy = Procesy(folder_roboczy)
     start = time.time()
@@ -202,28 +239,15 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
         if pierwsza is None or not pierwsza.startswith("BROKER gotowy"):
             raise BladBrokera(f"Broker nie wystartował: {pierwsza}")
 
-        # 2. koder: surowe klatki z wyjscia -> plik obrazu (dzwiek dolaczamy na koncu)
-        koder = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{szer}x{wys}",
-                 "-r", f"{fps:.3f}", "-i", "pipe:0"]
-        if ustawienia.rozdzielczosc_wyjscia is not None:
-            koder += ["-vf", f"scale={ustawienia.rozdzielczosc_wyjscia[0]}:{ustawienia.rozdzielczosc_wyjscia[1]}"]
-            koder += ffmpeg.opcje_kodera(*ustawienia.rozdzielczosc_wyjscia)
-        else:
-            koder += ffmpeg.opcje_kodera(szer, wys)
-        koder += ["-pix_fmt", "yuv420p", str(plik_obrazu)]
-        proces_kodera = procesy.uruchom("koder", koder, stdin=subprocess.PIPE)
-
-        # 3. wyjscie pisze prosto do kodera
-        procesy.uruchom("wyjscie", [program("wyjscie"), "--id", id_zadania], stdout=proces_kodera.stdin)
-        proces_kodera.stdin.close()
-
-        # 4. cenzorzy
+        # 2. cenzorzy
         for i in range(CENZORZY):
             procesy.uruchom(f"cenzor{i + 1}", [program("cenzor"), "--id", id_zadania])
 
-        # 5. procesy z modelami (Python)
+        # 3. procesy z modelami (Python) - mowa startuje przed koderem, zeby otworzyc rure audio
         wspolne = [sys.executable, "-m", "chillicenzo.potoki.broker.pracownik", "--id", id_zadania,
                    "--fps", f"{fps:.3f}", "--szerokosc", str(szer), "--wysokosc", str(wys)]
+        if gpu_id is not None:
+            wspolne += ["--gpu-id", str(gpu_id)]
         if ATRAPY:
             wspolne += ["--atrapy", ATRAPY]
         srodowisko = dict(os.environ, PYTHONIOENCODING="utf-8")
@@ -235,15 +259,68 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
         if ustawienia.rozmazuj_tekst:
             procesy.uruchom("tekst", wspolne + ["--rola", "tekst"], cwd=FOLDER_PROJEKTU, env=srodowisko)
         if z_mowa:
-            procesy.uruchom("mowa", wspolne + ["--rola", "mowa", "--wynik", str(plik_mowy)],
-                            cwd=FOLDER_PROJEKTU, env=srodowisko)
+            polecenie_mowy = wspolne + [
+                "--rola", "mowa", "--wynik", str(plik_mowy),
+                "--chunk-s", str(chunk_s),
+                "--poltony", str(ustawienia.przesuniecie_poltonow),
+                "--opoznienie-s", str(opoznienie_s),
+                "--rura-audio-wyj", rura_audio,
+            ]
+            if watki_audio is not None:
+                polecenie_mowy += ["--watki-audio", str(watki_audio)]
+            procesy.uruchom("mowa", polecenie_mowy, cwd=FOLDER_PROJEKTU, env=srodowisko)
+            czekaj_na_rure(rura_audio, procesy)
+
+        # 4. koder: surowe klatki z wyjscia (+ opcjonalnie live audio z mowy w trybie z_mowa)
+        if z_mowa:
+            kolejka_wideo = max(128, int((opoznienie_s + 3) * fps))
+            koder = [
+                "ffmpeg", "-y", "-v", "error",
+                "-analyzeduration", "0", "-probesize", "32",
+                "-thread_queue_size", str(kolejka_wideo),
+                "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{szer}x{wys}",
+                "-r", f"{fps:.3f}", "-i", "pipe:0",
+                "-analyzeduration", "0", "-probesize", "32",
+                "-thread_queue_size", "1024",
+                "-f", "f32le", "-ar", "16000", "-ac", "1", "-i", rura_audio,
+                "-map", "0:v:0", "-map", "1:a:0",
+            ]
+        else:
+            koder = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p",
+                     "-s", f"{szer}x{wys}", "-r", f"{fps:.3f}", "-i", "pipe:0", "-map", "0:v:0"]
+        if ustawienia.rozdzielczosc_wyjscia is not None:
+            koder += ["-vf", f"scale={ustawienia.rozdzielczosc_wyjscia[0]}:{ustawienia.rozdzielczosc_wyjscia[1]}"]
+            koder += ffmpeg.opcje_kodera(*ustawienia.rozdzielczosc_wyjscia)
+        else:
+            koder += ffmpeg.opcje_kodera(szer, wys)
+        koder += ["-pix_fmt", "yuv420p"]
+        if z_mowa:
+            koder += [*ffmpeg.KODEK_AUDIO]
+            if dlugosc is not None:
+                koder += ["-t", f"{dlugosc:.3f}"]
+            koder += opcje_wyjscia
+        elif plik_obrazu is not None:
+            koder += [str(plik_obrazu)]
+        else:
+            koder += opcje_wyjscia
+        proces_kodera = procesy.uruchom("koder", koder, stdin=subprocess.PIPE)
+
+        # 5. wyjscie pisze prosto do kodera
+        procesy.uruchom("wyjscie", [program("wyjscie"), "--id", id_zadania], stdout=proces_kodera.stdin)
+        proces_kodera.stdin.close()
 
         # 6. producent: zaczyna strumien RTSP, jak broker powie, ze wszyscy sa gotowi
-        producent = [program("producent"), "--id", id_zadania, "--film", str(wejscie),
+        producent = [program("producent"), "--id", id_zadania,
                      "--szerokosc", str(szer), "--wysokosc", str(wys), "--fps", f"{fps:.3f}",
                      "--audio", "1" if z_mowa else "0", "--port", str(port)]
-        if sciezka_dzwieku is not None:
-            producent += ["--dzwiek", str(sciezka_dzwieku), "--dlugosc", f"{dlugosc:.3f}"]
+        if rtsp_url is not None:
+            producent += ["--rtsp-url", str(rtsp_url)]
+            if czas_rtsp is not None:
+                producent += ["--dlugosc", f"{czas_rtsp:.3f}"]
+        else:
+            producent += ["--film", str(wejscie)]
+            if sciezka_dzwieku is not None:
+                producent += ["--dzwiek", str(sciezka_dzwieku), "--dlugosc", f"{dlugosc:.3f}"]
         procesy.uruchom("producent", producent)
 
         # --- czekamy na koniec, pokazujac postep ---
@@ -256,10 +333,11 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
             if linijka is None:
                 break  # broker skonczyl
             if linijka.startswith("POSTEP "):
-                procent = min(98, int(linijka.split()[1]) * 100 // wszystkie_klatki)
-                if postep is not None and procent != ostatni_procent:
-                    postep(procent)
-                    ostatni_procent = procent
+                if wszystkie_klatki is not None and postep is not None:
+                    procent = min(98, int(linijka.split()[1]) * 100 // wszystkie_klatki)
+                    if procent != ostatni_procent:
+                        postep(procent)
+                        ostatni_procent = procent
             elif linijka.startswith("BLAD"):
                 raise BladBrokera(linijka[5:])
             elif linijka:
@@ -277,24 +355,20 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
         if padniety is not None:
             raise BladBrokera(f"Proces {padniety} zakończył się błędem.")
         statystyki = json.loads(plik_statystyk.read_text(encoding="utf-8"))
-        log.info("Broker: obraz gotowy w %.1f s, %s", time.time() - start, statystyki)
+        log.info("Broker: gotowe w %.1f s, %s", time.time() - start, statystyki)
 
         # --- dzwiek ---
         przedzialy = []
         if z_mowa:
             przedzialy = json.loads(plik_mowy.read_text(encoding="utf-8"))["przedzialy"]
-        filtr = None
-        if ustawienia.moduluj_glos:
-            filtr = glos.filtr_dzwieku(przedzialy, ustawienia.przesuniecie_poltonow)
-        if filtr is not None and ffmpeg.przygotuj_dzwiek(zrodlo_dzwieku, plik_dzwieku, filtr):
-            ffmpeg.dolacz_dzwiek(plik_obrazu, plik_dzwieku, wyjscie, kopiuj=True, dlugosc=dlugosc)
-        else:
-            # dzwiek bez zmian (albo film bez dzwieku)
+        elif plik_obrazu is not None:
+            # bez modulacji glosu albo bez mowy: przepisujemy oryginalny dzwiek (albo sam obraz)
             ffmpeg.dolacz_dzwiek(plik_obrazu, zrodlo_dzwieku, wyjscie, dlugosc=dlugosc)
     except BaseException as blad:
         procesy.zabij()
         opis = procesy.zbierz_logi()
-        wyjscie.unlink(missing_ok=True)
+        if wyjscie is not None:
+            wyjscie.unlink(missing_ok=True)
         if isinstance(blad, BladBrokera) and opis:
             # opis bledu z procesu z modelem jest bardziej zrozumialy niz "proces zglosil blad"
             raise BladBrokera(opis) from blad
@@ -303,8 +377,8 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
         procesy.zbierz_logi()
     finally:
         procesy.zamknij_logi()
-        plik_obrazu.unlink(missing_ok=True)
-        plik_dzwieku.unlink(missing_ok=True)
+        if plik_obrazu is not None:
+            plik_obrazu.unlink(missing_ok=True)
         shutil.rmtree(folder_roboczy, ignore_errors=True)
 
     if postep is not None:

@@ -1,14 +1,25 @@
 # twarze: nasz model z face_censor_engine.py (wykrywanie, sledzenie, rozpoznawanie reportera, rozmycie)
 # tutaj tylko jego tworzenie i wektor cech reportera
 
+import os
 import threading
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-# ktora karta graficzna (DirectML), u nas 0 to RTX 3060
-KARTA_GRAFICZNA = 0
+# ktora karta graficzna (DirectML), u nas 0 to RTX 3060 (albo zmienna CHILLICENZO_GPU_ID)
+KARTA_GRAFICZNA = int(os.environ.get("CHILLICENZO_GPU_ID") or "0")
+
+
+def pobierz_id_karty(gpu_id=None):
+    """Zwraca identyfikator GPU DirectML z argumentu, env CHILLICENZO_GPU_ID lub KARTA_GRAFICZNA."""
+    if gpu_id is not None:
+        return int(gpu_id)
+    env = os.environ.get("CHILLICENZO_GPU_ID")
+    if env:
+        return int(env)
+    return int(KARTA_GRAFICZNA)
 # DirectML wywraca caly program (access violation), jak dwa modele licza na karcie w tym samym momencie
 # z roznych watkow (twarze w glownym, tekst w osobnym), wiec na karte wchodzi naraz tylko jeden model
 BLOKADA_KARTY = threading.Lock()
@@ -85,11 +96,12 @@ def rozmiar_dla_zdjecia(szerokosc, wysokosc):
 # na karcie ok. 11 ms, a wektor wychodzi ten sam
 # twarze liczymy po jednej, bo DirectML zwalnia na stale, jak dostaje rozne rozmiary wejscia
 # (rozna liczba twarzy naraz = rozny rozmiar)
-def rozpoznawanie_na_karcie(model):
+def rozpoznawanie_na_karcie(model, gpu_id=None):
     import onnxruntime as ort
 
+    device_id = pobierz_id_karty(gpu_id)
     model.session = ort.InferenceSession(
-        model.model_file, providers=[("DmlExecutionProvider", {"device_id": KARTA_GRAFICZNA}), "CPUExecutionProvider"]
+        model.model_file, providers=[("DmlExecutionProvider", {"device_id": device_id}), "CPUExecutionProvider"]
     )
     licz = model.get_feat
 
@@ -131,21 +143,22 @@ def wykrywanie_z_blokada(model):
 
 
 # wczytanie modelu (pierwszy raz pobiera buffalo_l, ok. 280 MB)
-def zrob_silnik():
+def zrob_silnik(gpu_id=None):
     try:
         from chillicenzo.potoki.wideo.face_censor_engine import FaceCensorEngine
     except ImportError:
         raise BrakDetektora(
             "Brak biblioteki InsightFace. Zainstaluj ją według README (sekcja Instalacja)."
         )
+    device_id = pobierz_id_karty(gpu_id)
     try:
-        silnik = FaceCensorEngine(gpu_device_id=KARTA_GRAFICZNA)
+        silnik = FaceCensorEngine(gpu_device_id=device_id)
     except Exception as blad:
         # np. brak internetu przy pierwszym pobieraniu modelu
         raise BrakDetektora(f"Nie udało się wczytać modelu twarzy: {blad}")
     # wykrywanie i rozpoznawanie twarzy licza na karcie, wiec dostaja blokade
     silnik.det_model.detect = wykrywanie_z_blokada(silnik.det_model)
-    silnik.rec_model.get_feat = rozpoznawanie_na_karcie(silnik.rec_model)
+    silnik.rec_model.get_feat = rozpoznawanie_na_karcie(silnik.rec_model, gpu_id=device_id)
     # nasza pikselizacja zamiast tej z modelu (patrz KRATKI_TWARZY)
     silnik.apply_pixel_blur = rozmaz_twarz
     return silnik

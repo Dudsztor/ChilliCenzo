@@ -98,11 +98,21 @@ def czestotliwosc_dzwieku(probki, od, do, czestotliwosc=16000):
 # ---------- filtr dzwieku ----------
 
 def test_filtr_dzwieku():
-    filtr = glos.filtr_dzwieku([{"start_sec": 1.0, "end_sec": 2.5}, {"start_sec": 4, "end_sec": 5}], 4)
+    przedzialy = [{"start_sec": 1.0, "end_sec": 2.5}, {"start_sec": 4, "end_sec": 5}]
+    filtr = glos.filtr_dzwieku(przedzialy, 4)
     assert "between(t,1.000,2.500)+between(t,4.000,5.000)" in filtr
     assert "rubberband=pitch=1.25992" in filtr  # 4 poltony = 2^(4/12)
-    # wyciszenie na koncu, po zmianie glosu
-    assert filtr.index("rubberband") < filtr.index("volume")
+    assert "aeval=" in filtr
+    assert "1000" in filtr
+    # cenzura na koncu, po zmianie glosu
+    assert filtr.index("rubberband") < filtr.index("aeval")
+
+    filtr_cisza = glos.filtr_dzwieku(przedzialy, 4, tryb="silence")
+    assert "between(t,1.000,2.500)+between(t,4.000,5.000)" in filtr_cisza
+    assert filtr_cisza.index("rubberband") < filtr_cisza.index("volume")
+
+    with pytest.raises(ValueError):
+        glos.filtr_dzwieku(przedzialy, 0, tryb="nieznany")
 
 
 # bez danych osobowych i bez przesuniecia nie ma czego zmieniac
@@ -378,13 +388,14 @@ def test_przebieg_z_dzwiekiem(tmp_path):
     assert len(silnik.zresetowane) == 1  # model zapomnial tory po filmie
     assert odczytaj_film(wyjscie)["szerokosc"] == 320
     dzwiek = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
-                             "stream=codec_type", "-of", "csv=p=0", str(wyjscie)],
-                            capture_output=True, text=True).stdout
-    assert "audio" in dzwiek
+                             "stream=codec_name", "-of", "csv=p=0", str(wyjscie)],
+                            capture_output=True, text=True).stdout.strip()
+    assert dzwiek == "mp3"
 
-    # w czasie "telefonu" cisza, poza nim pisk 440 Hz przesuniety o 4 poltony (ok. 554 Hz)
+    # w czasie "telefonu" ton beep 1 kHz, poza nim pisk 440 Hz przesuniety o 4 poltony (ok. 554 Hz)
     probki = czytaj_dzwiek(wyjscie, 16000)
-    assert glosnosc(probki, 0.25, 0.45) < 0.01
+    assert glosnosc(probki, 0.25, 0.45) > 0.1
+    assert abs(czestotliwosc_dzwieku(probki, 0.25, 0.45) - 1000) < 30
     assert glosnosc(probki, 0.85, 0.98) > 0.05
     assert abs(czestotliwosc_dzwieku(probki, 0.85, 0.98) - 554) < 20
     # dzwiek przygotowany w trakcie i sam obraz to pliki tymczasowe, po filmie ich nie ma
@@ -405,11 +416,11 @@ def test_przebieg_bez_dzwieku(tmp_path):
 @wymaga_ffmpeg
 def test_przygotuj_dzwiek(tmp_path):
     z_dzwiekiem = zrob_film(tmp_path / "a.mp4", dzwiek=True)
-    assert ffmpeg.przygotuj_dzwiek(z_dzwiekiem, tmp_path / "a.m4a", "volume=0")
-    assert glosnosc(czytaj_dzwiek(tmp_path / "a.m4a", 16000), 0.1, 0.9) < 0.01
+    assert ffmpeg.przygotuj_dzwiek(z_dzwiekiem, tmp_path / "a.mp3", "volume=0")
+    assert glosnosc(czytaj_dzwiek(tmp_path / "a.mp3", 16000), 0.1, 0.9) < 0.01
     bez_dzwieku = zrob_film(tmp_path / "b.mp4")
-    assert not ffmpeg.przygotuj_dzwiek(bez_dzwieku, tmp_path / "b.m4a")
-    assert not (tmp_path / "b.m4a").exists()
+    assert not ffmpeg.przygotuj_dzwiek(bez_dzwieku, tmp_path / "b.mp3")
+    assert not (tmp_path / "b.mp3").exists()
 
 
 # bez zaznaczonych twarzy model nie jest w ogole potrzebny, film skalujemy do 720p
@@ -727,3 +738,155 @@ def test_zgubiona_twarz_rozmazana():
         twarze_na_klatce = silnik.process_frame(klatka, reporter, stream_id="test", fps=30, apply_blur=True)
         assert len(twarze_na_klatce) == 1, nr
         assert twarze_na_klatce[0]["censor"]
+
+
+# konfiguracja GPU (DirectML device_id) i liczby watkow CPU dla Whispera
+def test_konfiguracja_gpu_i_watkow(monkeypatch):
+    import sys
+    import types
+
+    # --- twarze: pobierz_id_karty i zrob_silnik ---
+    monkeypatch.delenv("CHILLICENZO_GPU_ID", raising=False)
+    monkeypatch.setattr(twarze, "KARTA_GRAFICZNA", 0)
+    assert twarze.pobierz_id_karty() == 0
+    monkeypatch.setenv("CHILLICENZO_GPU_ID", "1")
+    assert twarze.pobierz_id_karty() == 1
+    assert twarze.pobierz_id_karty(2) == 2
+
+    wywolania_ort = []
+
+    class UdaneOrt:
+        class SessionOptions:
+            log_severity_level = 0
+
+        @staticmethod
+        def InferenceSession(model, sess_options=None, providers=None):
+            wywolania_ort.append(providers)
+            return types.SimpleNamespace(run=lambda *a, **k: None)
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", UdaneOrt)
+
+    class UdanyModel:
+        model_file = "dummy.onnx"
+        input_size = (800, 448)
+
+        def detect(self, klatka, *a, **kw):
+            return np.empty((0, 5), np.float32), None
+
+        def get_feat(self, imgs):
+            return np.zeros((1, 512), np.float32)
+
+    zapisane_gpu = []
+
+    class UdanyFaceEngine:
+        def __init__(self, gpu_device_id=0):
+            zapisane_gpu.append(gpu_device_id)
+            self.det_model = UdanyModel()
+            self.rec_model = UdanyModel()
+
+    monkeypatch.setitem(
+        sys.modules,
+        "chillicenzo.potoki.wideo.face_censor_engine",
+        types.SimpleNamespace(FaceCensorEngine=UdanyFaceEngine),
+    )
+
+    twarze.zrob_silnik()
+    twarze.zrob_silnik(gpu_id=2)
+    assert zapisane_gpu == [1, 2]
+    assert wywolania_ort[0][0] == ("DmlExecutionProvider", {"device_id": 1})
+    assert wywolania_ort[1][0] == ("DmlExecutionProvider", {"device_id": 2})
+
+    # --- tekst: DetektorTekstu.sesja_dla respektuje gpu_id oraz env ---
+    wywolania_ort.clear()
+    monkeypatch.setattr(tekst, "model_z_bajtami", lambda: b"onnx-bytes")
+    det_env = tekst.DetektorTekstu(lambda: object())
+    det_env.sesja_dla((640, 384))
+    det_jawne = tekst.DetektorTekstu(lambda: object(), gpu_id=3)
+    det_jawne.sesja_dla((640, 384))
+    assert wywolania_ort[0][0] == ("DmlExecutionProvider", {"device_id": 1})
+    assert wywolania_ort[1][0] == ("DmlExecutionProvider", {"device_id": 3})
+
+    # --- glos: pobierz_watki_audio i zrob_silnik_audio ---
+    monkeypatch.delenv("CHILLICENZO_WATKI_AUDIO", raising=False)
+    monkeypatch.setattr(glos, "WATKI_WHISPERA", 4)
+    assert glos.pobierz_watki_audio() == 4
+    monkeypatch.setenv("CHILLICENZO_WATKI_AUDIO", "2")
+    assert glos.pobierz_watki_audio() == 2
+    assert glos.pobierz_watki_audio(6) == 6
+
+    zapisane_watki = []
+
+    class UdanyAudioEngine:
+        def __init__(self, beam_size=5, cpu_threads=4):
+            zapisane_watki.append(cpu_threads)
+            self.whisper = object()
+            self._pii = types.SimpleNamespace(nlp=object())
+
+    monkeypatch.setattr(glos, "silnik_na_karcie", lambda cls: None)
+    monkeypatch.setitem(sys.modules, "faster_whisper", types.SimpleNamespace())
+    monkeypatch.setitem(
+        sys.modules,
+        "spacy",
+        types.SimpleNamespace(util=types.SimpleNamespace(is_package=lambda name: True)),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "chillicenzo.potoki.audio.audio_censor_engine",
+        types.SimpleNamespace(AudioCensorEngine=UdanyAudioEngine),
+    )
+
+    glos.zrob_silnik_audio()
+    glos.zrob_silnik_audio(watki=6)
+    assert zapisane_watki == [2, 6]
+
+
+# strumieniowe wykrywanie PII w chunkach z zakladka: encja na granicy 3.0 s oraz izolacja strumieni
+def test_wykryj_w_kawalku_granica_i_izolacja():
+    from chillicenzo.potoki.audio.audio_censor_engine import _StreamState
+
+    class PustePII:
+        def detect(self, words):
+            return []
+
+    class UdawanySilnik:
+        def __init__(self):
+            self._pii = PustePII()
+            self._streams = {}
+            self.wywolania = []
+
+        def _get_state(self, stream_id):
+            if stream_id not in self._streams:
+                self._streams[stream_id] = _StreamState()
+            return self._streams[stream_id]
+
+        def reset_stream(self, stream_id):
+            self._streams.pop(stream_id, None)
+
+        def _transcribe_pcm(self, pcm, offset):
+            koniec = offset + len(pcm) / glos.CZESTOTLIWOSC
+            self.wywolania.append((round(offset, 2), round(koniec, 2)))
+            # slowa rozlozone na granicy 3.0 s ("600" przed 3.0, "123 456" po 3.0)
+            wszystkie = slowa("to 1.0 jest 1.2 numer 2.3 600 2.6 123 3.1 456 3.4 koniec 4.0")
+            return [w for w in wszystkie if w.end > offset and w.start < koniec]
+
+    silnik = UdawanySilnik()
+    chunk = np.zeros(3 * glos.CZESTOTLIWOSC, dtype=np.float32)
+
+    p0 = glos.wykryj_w_kawalku(silnik, chunk, 0.0, stream_id="s1", overlap_sec=0.75)
+    p1 = glos.wykryj_w_kawalku(silnik, chunk, 3.0, stream_id="s1", overlap_sec=0.75)
+
+    # drugi chunk dostal 0.75 s zakladki z pierwszego: [2.25, 6.0]
+    assert silnik.wywolania == [(0.0, 3.0), (2.25, 6.0)]
+    polaczone = glos.polacz_przedzialy(p0 + p1)
+    assert len(polaczone) == 1
+    assert polaczone[0]["start_sec"] == pytest.approx(2.6 - glos.MARGINES, abs=1e-4)
+    assert polaczone[0]["end_sec"] == pytest.approx(3.5 + glos.MARGINES, abs=1e-4)
+    # scalanie z obu chunkow nie podwaja licznika slow (3 slowa numeru: 600, 123, 456)
+    assert polaczone[0]["slowa"] == 3
+
+    # drugi niezalezny stream_id zaczyna od 0.0 bez wplywu stanu "s1"
+    p_s2 = glos.wykryj_w_kawalku(silnik, chunk, 0.0, stream_id="s2", overlap_sec=0.75)
+    assert silnik.wywolania[-1] == (0.0, 3.0)
+    assert len(p_s2) == 1
+    silnik.reset_stream("s1")
+    assert "s1" not in silnik._streams and "s2" in silnik._streams

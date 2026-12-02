@@ -57,6 +57,10 @@ def test_caly_film(tmp_path):
     assert wynik["wyciszone"][0].startswith("PHONE+NUMER ")
     assert procenty[-1] == 100
     assert odczytaj_film(wyjscie)["szerokosc"] == 320
+    kodek_dzwieku = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+                                    "stream=codec_name", "-of", "csv=p=0", str(wyjscie)],
+                                   capture_output=True, text=True).stdout.strip()
+    assert kodek_dzwieku == "mp3"
 
     wej = list(czytaj_klatki(wejscie, 320, 240))
     wyj = list(czytaj_klatki(wyjscie, 320, 240))
@@ -68,9 +72,12 @@ def test_caly_film(tmp_path):
         # poza ramkami obraz zostaje (szum dalej jest)
         assert szum_w_kratkach(b, 220, 150, 7) > 12  # koder troche wygladza szum
 
-    # w czasie "telefonu" cisza, potem dzwiek
+    # w czasie "telefonu" ton beep 1 kHz, potem dzwiek z oryginalu
     probki = czytaj_dzwiek(wyjscie, 16000)
-    assert np.sqrt(np.mean(probki[int(0.25 * 16000):int(0.45 * 16000)] ** 2)) < 0.01
+    fragment = probki[int(0.25 * 16000):int(0.45 * 16000)]
+    assert np.sqrt(np.mean(fragment ** 2)) > 0.1
+    widmo = np.abs(np.fft.rfft(fragment))
+    assert abs(np.argmax(widmo) * 16000 / len(fragment) - 1000) < 30
     assert np.sqrt(np.mean(probki[int(0.85 * 16000):int(0.98 * 16000)] ** 2)) > 0.05
     # pliki tymczasowe (sam obraz, dzwiek) sprzatniete
     assert sorted(p.name for p in tmp_path.iterdir()) == ["wej.mp4", "wyj.mp4"]
@@ -104,3 +111,196 @@ def test_blad_modelu(tmp_path, monkeypatch):
     with pytest.raises(uruchom.BladBrokera, match="brak modelu"):
         uruchom.przetworz_film(wejscie, tmp_path / "wyj.mp4", UstawieniaZadania())
     assert sorted(p.name for p in tmp_path.iterdir()) == ["wej.mp4"]
+
+
+# wielowatkowy worker Mowa: nie blokuje SHM, wykrywa PII na granicy chunkow i wysyla live audio po rubberband + beep
+def test_mowa_wielowatkowa_i_live_rura(tmp_path):
+    import json
+    import threading
+    import time
+    import types
+    import uuid
+    from chillicenzo.potoki.audio.audio_censor_engine import _StreamState
+    from chillicenzo.potoki.audio.pii_detector import WordToken
+    from chillicenzo.potoki.broker import pracownik
+
+    class PustePII:
+        def detect(self, slowa):
+            return []
+
+    class WolnySilnik:
+        def __init__(self):
+            self._pii = PustePII()
+            self._streams = {}
+            self.okna = []
+
+        def _get_state(self, stream_id="default"):
+            if stream_id not in self._streams:
+                self._streams[stream_id] = _StreamState()
+            return self._streams[stream_id]
+
+        def reset_stream(self, stream_id="default"):
+            self._streams.pop(stream_id, None)
+
+        def _transcribe_pcm(self, probki, offset):
+            time.sleep(0.2)
+            koniec = offset + len(probki) / 16000.0
+            self.okna.append((round(offset, 2), round(koniec, 2)))
+            tekst = "dzien 1.0 numer 2.3 600 2.6 123 3.1 456 3.4 ok 4.5".split()
+            wszystkie = [
+                WordToken(tekst[i], float(tekst[i + 1]), float(tekst[i + 1]) + 0.1)
+                for i in range(0, len(tekst), 2)
+            ]
+            return [s for s in wszystkie if s.end > offset and s.start < koniec]
+
+    class FakePolaczenie:
+        def __init__(self, bloki):
+            self.bloki = bloki
+
+        def dzwiek(self, miejsce):
+            return self.bloki[miejsce]
+
+    rura = rf"\\.\pipe\chillicenzo_test_mowa_{uuid.uuid4().hex[:8]}"
+    wynik_json = tmp_path / "mowa.json"
+    args = types.SimpleNamespace(
+        wynik=str(wynik_json),
+        atrapy="tak",
+        chunk_s=3.0,
+        watki_audio=2,
+        poltony=4.0,
+        opoznienie_s=6.0,
+        rura_audio_wyj=rura,
+    )
+    mowa = pracownik.Mowa(args, 320, 240)
+    mowa.silnik = WolnySilnik()
+
+    # podpinamy czytelnika rury live audio (symulacja kodera FFmpeg)
+    odebrane = []
+
+    def czytaj_rure():
+        for _ in range(100):
+            try:
+                with open(rura, "rb") as f:
+                    odebrane.append(f.read())
+                return
+            except OSError:
+                time.sleep(0.02)
+
+    watek_czyt = threading.Thread(target=czytaj_rure, daemon=True)
+    watek_czyt.start()
+
+    # 8 sekund czystego tonu 440 Hz w 1-sekundowych kawalkach int16
+    t = np.arange(16000, dtype=np.float32) / 16000.0
+    blok_i16 = (0.3 * 32767 * np.sin(2 * np.pi * 440 * t)).astype(np.int16)
+    pol = FakePolaczenie([blok_i16 for _ in range(8)])
+
+    czasy_przetworz = []
+    for nr in range(8):
+        t_start = time.perf_counter()
+        odp = mowa.przetworz(pol, nr, nr)
+        czasy_przetworz.append(time.perf_counter() - t_start)
+        assert odp[0].rodzaj == wspolne.WIAD_ZROBIONE
+
+    # przetworz() nie czeka na 0.2 s inferencji ani na rubberband
+    assert max(czasy_przetworz) < 0.05
+
+    _, ile_przedzialow = mowa.dokoncz()
+    watek_czyt.join(timeout=5)
+    assert ile_przedzialow == 1
+    raport = json.loads(wynik_json.read_text(encoding="utf-8"))
+    assert len(raport["przedzialy"]) == 1
+    assert raport["przedzialy"][0]["slowa"] == 3
+    assert raport["sekundy"] == pytest.approx(8.0)
+
+    # weryfikacja live strumienia audio: rubberband (554 Hz) przed beepem (1000 Hz)
+    wyj_pcm = np.frombuffer(b"".join(odebrane), dtype=np.float32)
+    assert len(wyj_pcm) > 7 * 16000
+
+    def dominujaca_hz(t0, t1):
+        frag = wyj_pcm[int(t0 * 16000):int(t1 * 16000)]
+        return float(np.argmax(np.abs(np.fft.rfft(frag))) * 16000 / len(frag))
+
+    assert abs(dominujaca_hz(1.0, 2.0) - 554) < 20
+    assert abs(dominujaca_hz(2.7, 3.4) - 1000) < 20
+    assert abs(dominujaca_hz(4.5, 5.5) - 554) < 20
+
+
+# dluzszy film (7 s) przez caly broker z chunk_s=3.0 i live muxingiem A/V -> MP3 + beep + rubberband
+def test_mowa_chunki_przez_brokera(tmp_path):
+    wejscie = tmp_path / "wej7.mp4"
+    subprocess.run([
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "lavfi", "-i", "testsrc=size=320x240:rate=10:duration=7",
+        "-f", "lavfi", "-i", "sine=f=440:duration=7",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(wejscie),
+    ], check=True)
+    wyjscie = tmp_path / "wyj7.mp4"
+
+    wynik = uruchom.przetworz_film(wejscie, wyjscie, UstawieniaZadania(), chunk_s=3.0, opoznienie_s=6.0)
+    assert wynik["klatki"] == 70
+    assert wynik["wyciszenia"] == 1
+    assert wynik["usuniete_slowa"] == 5
+
+    kodek = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+                            "stream=codec_name", "-of", "csv=p=0", str(wyjscie)],
+                           capture_output=True, text=True).stdout.strip()
+    assert kodek == "mp3"
+
+    probki = czytaj_dzwiek(wyjscie, 16000)
+
+    def dominujaca_hz(t0, t1):
+        frag = probki[int(t0 * 16000):int(t1 * 16000)]
+        return float(np.argmax(np.abs(np.fft.rfft(frag))) * 16000 / len(frag))
+
+    assert abs(dominujaca_hz(0.25, 0.45) - 1000) < 30
+    assert abs(dominujaca_hz(4.0, 6.0) - 554) < 20
+
+
+# bezposredni strumien RTSP (--rtsp-url w producent.c) z lokalnym serwerem RTSP
+def test_producent_rtsp_url(tmp_path):
+    import time
+    from pathlib import Path
+
+    feeder_c = Path(__file__).resolve().parents[1] / "tests" / "rtsp_feeder.c"
+    if not feeder_c.exists():
+        pytest.skip("brak tests/rtsp_feeder.c")
+    feeder_exe = tmp_path / "rtsp_feeder.exe"
+    subprocess.run([uruchom.gcc(), "-O2", "-o", str(feeder_exe), str(feeder_c), "-lws2_32"], check=True)
+
+    wejscie = tmp_path / "wej_rtsp.mp4"
+    subprocess.run([
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "lavfi", "-i", "testsrc=size=320x240:rate=10:duration=8",
+        "-f", "lavfi", "-i", "sine=f=440:duration=8",
+        "-c:v", "libx264", "-g", "5", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-ar", "16000", "-ac", "1", str(wejscie),
+    ], check=True)
+
+    port = uruchom.wolny_port()
+    rtsp_url = f"rtsp://127.0.0.1:{port}/live"
+    wyjscie = tmp_path / "wyj_rtsp.mp4"
+
+    feeder = subprocess.Popen(
+        [str(feeder_exe), "--input", str(wejscie), "--port", str(port), "--path", "live", "--loop", "0"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        # czekamy chwile, az feeder i ffmpeg pusher zestawia strumien SDP
+        time.sleep(1.0)
+        wynik = uruchom.przetworz_film(
+            None, wyjscie, UstawieniaZadania(), rtsp_url=rtsp_url, czas_rtsp=2.0,
+            chunk_s=2.0, opoznienie_s=3.0, info_strumienia=(320, 240, 10.0, True),
+        )
+        assert wynik["klatki"] >= 10
+        assert wynik["wyciszenia"] == 1
+        assert odczytaj_film(wyjscie)["szerokosc"] == 320
+        kodek = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+                                "stream=codec_name", "-of", "csv=p=0", str(wyjscie)],
+                               capture_output=True, text=True).stdout.strip()
+        assert kodek == "mp3"
+        probki = czytaj_dzwiek(wyjscie, 16000)
+        frag = probki[int(0.25 * 16000):int(0.45 * 16000)]
+        assert abs(float(np.argmax(np.abs(np.fft.rfft(frag))) * 16000 / len(frag)) - 1000) < 30
+    finally:
+        feeder.kill()
+        feeder.wait(timeout=5)

@@ -6,16 +6,24 @@
 #        [--zdjecie plik ...] [--wynik plik.json] [--atrapy tak|blad]
 # --atrapy = proste atrapy modeli zamiast prawdziwych (do testow, tak jak w testy/test_potok_wideo.py)
 
+import _winapi
 import argparse
+from collections import deque
 import json
 import logging
+import msvcrt
+import os
+import queue
+import subprocess
 import sys
+import threading
 import time
 import uuid
 
 import cv2
 import numpy as np
 
+from chillicenzo.potoki.audio.audio_censor_engine import AudioCensorEngine, _StreamState
 from chillicenzo.potoki.broker import wspolne as w
 
 log = logging.getLogger("pracownik")
@@ -44,22 +52,38 @@ class AtrapaTekstu:
         return [("KR 4X921", 0.99) for _ in lista_rogow]
 
 
-# zawsze "slyszy" ten sam tekst z numerem telefonu
+# zawsze "slyszy" ten sam tekst z numerem telefonu (kompatybilna z wykryj_w_kawalku)
 class AtrapaMowy:
     def __init__(self):
         from chillicenzo.potoki.audio.pii_detector import PIISpan
 
         class AtrapaPII:
             def detect(self, slowa):
-                return [PIISpan("PHONE", "600 123 456", 0.2, 0.5)]
+                if any(s.word == "600" for s in slowa):
+                    return [PIISpan("PHONE", "600 123 456", 0.2, 0.5)]
+                return []
 
         self._pii = AtrapaPII()
+        self._streams = {}
+
+    def _get_state(self, stream_id="default"):
+        if stream_id not in self._streams:
+            self._streams[stream_id] = _StreamState()
+        return self._streams[stream_id]
+
+    def reset_stream(self, stream_id="default"):
+        self._streams.pop(stream_id, None)
 
     def _transcribe_pcm(self, probki, przesuniecie):
         from chillicenzo.potoki.audio.pii_detector import WordToken
 
+        koniec = przesuniecie + len(probki) / 16000.0
         tekst = "mój 0.0 numer 0.1 600 0.2 123 0.3 456 0.4".split()
-        return [WordToken(tekst[i], float(tekst[i + 1]), float(tekst[i + 1]) + 0.1) for i in range(0, len(tekst), 2)]
+        wszystkie = [
+            WordToken(tekst[i], float(tekst[i + 1]), float(tekst[i + 1]) + 0.1)
+            for i in range(0, len(tekst), 2)
+        ]
+        return [s for s in wszystkie if s.end > przesuniecie and s.start < koniec]
 
 
 # ---------- twarze ----------
@@ -80,7 +104,7 @@ class Twarze:
             self.wektor = None
             return
         start = time.time()
-        self.silnik = twarze.zrob_silnik()
+        self.silnik = twarze.zrob_silnik(gpu_id=argumenty.gpu_id)
         self.wektor = twarze.wektor_reportera(self.silnik, argumenty.zdjecie or [])
         twarze.ustaw_rozmiar_wykrywania(self.silnik, szerokosc, wysokosc)
         # pierwsze wykrywanie w nowym rozmiarze kompiluje model na karcie (ok. 2 s), robimy to przed startem
@@ -124,7 +148,7 @@ class Tekst:
         if argumenty.atrapy:
             detektor = AtrapaTekstu()
         else:
-            detektor = tekst.zrob_detektor_tekstu()
+            detektor = tekst.zrob_detektor_tekstu(gpu_id=argumenty.gpu_id)
             # rozgrzanie modelu w rozmiarze tego filmu (patrz Twarze)
             pusta = np.zeros((wysokosc, szerokosc, 3), np.uint8)
             if max(szerokosc, wysokosc) > tekst.MAKS_BOK:
@@ -174,6 +198,16 @@ class Tekst:
 
 # ---------- mowa ----------
 
+# otwiera serwer named pipe do wysylania ocenzurowanego strumienia audio f32le do kodera ffmpeg
+def _utworz_rure_wyjsciowa(sciezka):
+    PIPE_ACCESS_OUTBOUND = 0x00000002
+    PIPE_TYPE_BYTE = 0x00000000
+    PIPE_WAIT = 0x00000000
+    return _winapi.CreateNamedPipe(
+        sciezka, PIPE_ACCESS_OUTBOUND, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 65536, 65536, 0, 0
+    )
+
+
 class Mowa:
     rola = w.ROLA_AUDIO
 
@@ -182,25 +216,277 @@ class Mowa:
 
         self.glos = glos
         self.plik_wyniku = argumenty.wynik
-        self.kawalki = {}
-        if argumenty.atrapy:
-            self.silnik = AtrapaMowy()
-        else:
-            self.silnik = glos.zrob_silnik_audio()
+        self.strumien = uuid.uuid4().hex
+        self.chunk_s = max(1.0, float(argumenty.chunk_s))
+        self.chunk_probek = int(round(self.chunk_s * glos.CZESTOTLIWOSC))
+        self.poltony = float(argumenty.poltony)
+        self.opoznienie_s = max(0.0, float(argumenty.opoznienie_s))
+        self.rura_wyj_sciezka = argumenty.rura_audio_wyj
+        self.lacznie_probek = 0
 
-    # kawalek dzwieku ze strumienia: tylko kopiujemy, Whisper liczy na koncu (na calym nagraniu jest dokladniejszy)
+        self.lock = threading.Lock()
+        self.cond_wyj = threading.Condition(self.lock)
+        self.surowe_przedzialy = []
+        self.przeanalizowane_do_s = 0.0
+        self.ai_zakonczone = False
+        self.wyjscie_koniec = False
+        self.anulowano = False
+        self.blad = None
+
+        # rura wyjsciowa musi istniec przed wyslaniem WIAD_REJESTRACJA do brokera
+        self._uchwyt_rury = None
+        self._klient_polaczony = False
+        self.bufor_wyj = deque()
+        self._kolejka_rb = None
+        self._proc_rb = None
+        self._watek_rb_pisz = None
+        self._watek_rb_czytaj = None
+        self._watek_wyj = None
+        self._nastepny_czas_wyj = 0.0
+
+        if self.rura_wyj_sciezka:
+            self._uchwyt_rury = _utworz_rure_wyjsciowa(self.rura_wyj_sciezka)
+
+        try:
+            if argumenty.atrapy:
+                self.silnik = AtrapaMowy()
+            else:
+                self.silnik = glos.zrob_silnik_audio(watki=argumenty.watki_audio)
+        except BaseException:
+            if self._uchwyt_rury is not None:
+                _winapi.CloseHandle(self._uchwyt_rury)
+                self._uchwyt_rury = None
+            raise
+
+        self.kolejka_ai = queue.Queue()
+        self._watek_ai = threading.Thread(target=self._petla_ai, name="mowa-ai", daemon=True)
+        self._watek_ai.start()
+
+        if self.rura_wyj_sciezka:
+            if self.poltony != 0.0:
+                self._uruchom_rubberband()
+            self._watek_wyj = threading.Thread(target=self._petla_wyjscia, name="mowa-wyj", daemon=True)
+            self._watek_wyj.start()
+
+    def _uruchom_rubberband(self):
+        polecenie = [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "f32le", "-ar", str(self.glos.CZESTOTLIWOSC), "-ac", "1", "-i", "pipe:0",
+            "-af", f"rubberband=pitch={2 ** (self.poltony / 12):.5f}",
+            "-f", "f32le", "-ar", str(self.glos.CZESTOTLIWOSC), "-ac", "1", "pipe:1",
+        ]
+        bez_okna = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self._proc_rb = subprocess.Popen(
+            polecenie, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            creationflags=bez_okna,
+        )
+        self._kolejka_rb = queue.Queue()
+        self._watek_rb_pisz = threading.Thread(target=self._petla_rb_pisz, name="mowa-rb-pisz", daemon=True)
+        self._watek_rb_czytaj = threading.Thread(target=self._petla_rb_czytaj, name="mowa-rb-czytaj", daemon=True)
+        self._watek_rb_pisz.start()
+        self._watek_rb_czytaj.start()
+
+    def _ustaw_blad(self, blad):
+        with self.cond_wyj:
+            if self.blad is None:
+                self.blad = blad
+            self.cond_wyj.notify_all()
+
+    # kawalek dzwieku ze strumienia: kopiujemy do kolejek i natychmiast zwalniamy miejsce w SHM
     def przetworz(self, polaczenie, miejsce, nr):
-        self.kawalki[nr] = polaczenie.dzwiek(miejsce)
+        with self.lock:
+            if self.blad is not None:
+                raise self.blad
+        probki = polaczenie.dzwiek(miejsce).astype(np.float32) / 32768.0
+        t0 = self.lacznie_probek / self.glos.CZESTOTLIWOSC
+        self.lacznie_probek += len(probki)
+        t1 = self.lacznie_probek / self.glos.CZESTOTLIWOSC
+
+        self.kolejka_ai.put(probki)
+        if self.rura_wyj_sciezka:
+            if self._kolejka_rb is not None:
+                self._kolejka_rb.put(probki)
+            else:
+                with self.cond_wyj:
+                    self.bufor_wyj.append((t0, t1, probki))
+                    self.cond_wyj.notify_all()
         return [w.wiadomosc(w.WIAD_ZROBIONE, self.rola, miejsce, nr)]
 
+    # watek AI: sklada kawalki po chunk_s (domyslnie 3 s) i analizuje rownolegle z wideo
+    def _petla_ai(self):
+        bufor = np.empty(0, dtype=np.float32)
+        start_sec = 0.0
+        try:
+            while True:
+                kawalek = self.kolejka_ai.get()
+                if kawalek is None:
+                    break
+                bufor = kawalek if bufor.size == 0 else np.concatenate([bufor, kawalek])
+                while len(bufor) >= self.chunk_probek:
+                    do_analizy = bufor[:self.chunk_probek]
+                    bufor = bufor[self.chunk_probek:]
+                    przedzialy = self.glos.wykryj_w_kawalku(
+                        self.silnik, do_analizy, start_sec, stream_id=self.strumien
+                    )
+                    start_sec += len(do_analizy) / self.glos.CZESTOTLIWOSC
+                    przetworzono = self.silnik._get_state(self.strumien).processed_up_to_sec
+                    with self.cond_wyj:
+                        self.surowe_przedzialy.extend(przedzialy)
+                        self.przeanalizowane_do_s = max(self.przeanalizowane_do_s, przetworzono)
+                        self.cond_wyj.notify_all()
+
+            if not self.anulowano and len(bufor) > 0:
+                przedzialy = self.glos.wykryj_w_kawalku(
+                    self.silnik, bufor, start_sec, stream_id=self.strumien
+                )
+                with self.cond_wyj:
+                    self.surowe_przedzialy.extend(przedzialy)
+        except Exception as blad:
+            self._ustaw_blad(blad)
+        finally:
+            self.silnik.reset_stream(self.strumien)
+            with self.cond_wyj:
+                self.ai_zakonczone = True
+                self.przeanalizowane_do_s = float("inf")
+                self.cond_wyj.notify_all()
+
+    def _petla_rb_pisz(self):
+        try:
+            while True:
+                probki = self._kolejka_rb.get()
+                if probki is None or self.anulowano:
+                    break
+                self._proc_rb.stdin.write(probki.tobytes())
+            if self._proc_rb.stdin:
+                self._proc_rb.stdin.close()
+        except OSError as blad:
+            if not self.anulowano:
+                self._ustaw_blad(blad)
+
+    def _petla_rb_czytaj(self):
+        rozmiar_bloku = self.glos.CZESTOTLIWOSC * 4  # 1 s float32 mono
+        try:
+            while not self.anulowano:
+                dane = self._proc_rb.stdout.read(rozmiar_bloku)
+                if not dane:
+                    break
+                pelne = len(dane) - (len(dane) % 4)
+                if pelne <= 0:
+                    continue
+                blok = np.frombuffer(dane[:pelne], dtype=np.float32).copy()
+                t0 = self._nastepny_czas_wyj
+                t1 = t0 + len(blok) / self.glos.CZESTOTLIWOSC
+                self._nastepny_czas_wyj = t1
+                with self.cond_wyj:
+                    self.bufor_wyj.append((t0, t1, blok))
+                    self.cond_wyj.notify_all()
+            kod = self._proc_rb.wait()
+            if kod != 0 and not self.anulowano:
+                err = self._proc_rb.stderr.read().decode("utf-8", errors="replace").strip()
+                self._ustaw_blad(RuntimeError(f"Filtr rubberband zakończył się błędem: {err[-200:]}"))
+        except Exception as blad:
+            if not self.anulowano:
+                self._ustaw_blad(blad)
+
+    # watek wyjscia live: trzyma bloki az AI przeanalizuje je z zakladka, naklada ton beep i wysyla do rury
+    def _petla_wyjscia(self):
+        plik = None
+        try:
+            _winapi.ConnectNamedPipe(self._uchwyt_rury, 0)
+            self._klient_polaczony = True
+            fd = msvcrt.open_osfhandle(self._uchwyt_rury, 0)
+            self._uchwyt_rury = None
+            plik = os.fdopen(fd, "wb")
+
+            while True:
+                with self.cond_wyj:
+                    while not self.anulowano and self.blad is None:
+                        if self.bufor_wyj:
+                            t0, t1, _ = self.bufor_wyj[0]
+                            if t1 <= self.przeanalizowane_do_s or self.ai_zakonczone:
+                                break
+                        elif self.wyjscie_koniec:
+                            return
+                        self.cond_wyj.wait(timeout=0.1)
+
+                    if self.anulowano or self.blad is not None:
+                        return
+                    t0, t1, blok = self.bufor_wyj.popleft()
+                    lokalne = [
+                        {
+                            "start_sec": p["start_sec"] - t0,
+                            "end_sec": p["end_sec"] - t0,
+                            "censor": p.get("censor", True),
+                        }
+                        for p in self.surowe_przedzialy
+                        if p.get("censor", True) and p["end_sec"] > t0 and p["start_sec"] < t1
+                    ]
+
+                ocenzurowany = AudioCensorEngine.mute_pcm(
+                    blok, lokalne, sample_rate=self.glos.CZESTOTLIWOSC, mode="beep"
+                )
+                plik.write(ocenzurowany.tobytes())
+                plik.flush()
+        except Exception as blad:
+            if not self.anulowano:
+                self._ustaw_blad(blad)
+        finally:
+            if plik is not None:
+                try:
+                    plik.close()
+                except OSError:
+                    pass
+            elif self._uchwyt_rury is not None:
+                try:
+                    _winapi.CloseHandle(self._uchwyt_rury)
+                except OSError:
+                    pass
+                self._uchwyt_rury = None
+
     def dokoncz(self):
-        probki = np.zeros(0, np.float32)
-        if self.kawalki:
-            probki = np.concatenate([self.kawalki[nr] for nr in sorted(self.kawalki)]).astype(np.float32) / 32768
-        przedzialy = self.glos.znajdz_w_probkach(self.silnik, probki)
-        with open(self.plik_wyniku, "w", encoding="utf-8") as plik:
-            json.dump({"przedzialy": przedzialy, "sekundy": len(probki) / self.glos.CZESTOTLIWOSC}, plik)
+        self.kolejka_ai.put(None)
+        self._watek_ai.join()
+
+        if self._kolejka_rb is not None:
+            self._kolejka_rb.put(None)
+            self._watek_rb_pisz.join()
+            self._watek_rb_czytaj.join()
+
+        if self._watek_wyj is not None:
+            with self.cond_wyj:
+                self.wyjscie_koniec = True
+                self.cond_wyj.notify_all()
+            self._watek_wyj.join()
+
+        with self.lock:
+            if self.blad is not None:
+                raise self.blad
+            przedzialy = self.glos.polacz_przedzialy(self.surowe_przedzialy)
+
+        if self.plik_wyniku:
+            with open(self.plik_wyniku, "w", encoding="utf-8") as plik:
+                json.dump({"przedzialy": przedzialy, "sekundy": self.lacznie_probek / self.glos.CZESTOTLIWOSC}, plik)
         return [], len(przedzialy)
+
+    def zamknij(self):
+        self.anulowano = True
+        self.kolejka_ai.put(None)
+        if self._kolejka_rb is not None:
+            self._kolejka_rb.put(None)
+        if self._proc_rb is not None and self._proc_rb.poll() is None:
+            self._proc_rb.kill()
+        if self._uchwyt_rury is not None and not self._klient_polaczony and self.rura_wyj_sciezka:
+            try:
+                with open(self.rura_wyj_sciezka, "rb"):
+                    pass
+            except OSError:
+                pass
+        with self.cond_wyj:
+            self.wyjscie_koniec = True
+            self.cond_wyj.notify_all()
+        for watek in (self._watek_ai, self._watek_rb_pisz, self._watek_rb_czytaj, self._watek_wyj):
+            if watek is not None and watek.is_alive():
+                watek.join(timeout=2.0)
 
 
 ROLE = {"twarze": Twarze, "tekst": Tekst, "mowa": Mowa}
@@ -216,12 +502,19 @@ def main():
     parser.add_argument("--zdjecie", action="append")
     parser.add_argument("--wynik")
     parser.add_argument("--atrapy", default="")
+    parser.add_argument("--gpu-id", type=int, default=None)
+    parser.add_argument("--chunk-s", type=float, default=3.0)
+    parser.add_argument("--watki-audio", type=int, default=None)
+    parser.add_argument("--poltony", type=float, default=0.0)
+    parser.add_argument("--opoznienie-s", type=float, default=6.0)
+    parser.add_argument("--rura-audio-wyj", default=None)
     argumenty = parser.parse_args()
     logging.basicConfig(level=logging.INFO, stream=sys.stderr,
                         format=f"%(asctime)s [{argumenty.rola}] %(levelname)s %(message)s")
 
     polaczenie = w.Polaczenie(argumenty.id)
     klasa = ROLE[argumenty.rola]
+    proces = None
     try:
         # najpierw model, dopiero potem zglaszamy sie brokerowi (strumien rusza, jak wszyscy sa gotowi)
         proces = klasa(argumenty, argumenty.szerokosc, argumenty.wysokosc)
@@ -248,6 +541,8 @@ def main():
             pass
         sys.exit(1)
     finally:
+        if proces is not None and hasattr(proces, "zamknij"):
+            proces.zamknij()
         polaczenie.zamknij()
 
 

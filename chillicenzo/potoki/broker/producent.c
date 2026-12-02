@@ -127,6 +127,7 @@ static void zglos_blad(const char *opis) {
 int main(int argc, char **argv) {
     const char *id = argument(argc, argv, "--id", "test");
     const char *film = argument(argc, argv, "--film", NULL);
+    const char *rtsp_url = argument(argc, argv, "--rtsp-url", NULL);
     const char *plik_mp3 = argument(argc, argv, "--dzwiek", NULL);
     int szer = atoi(argument(argc, argv, "--szerokosc", "0"));
     int wys = atoi(argument(argc, argv, "--wysokosc", "0"));
@@ -134,7 +135,7 @@ int main(int argc, char **argv) {
     bool z_dzwiekiem = atoi(argument(argc, argv, "--audio", "0")) != 0;
     int port = atoi(argument(argc, argv, "--port", "8554"));
     const char *dlugosc = argument(argc, argv, "--dlugosc", NULL);
-    if (!film || szer <= 0 || wys <= 0 || (uint32_t)(szer * wys * 3 / 2) > ROZMIAR_OBRAZU) {
+    if ((!film && !rtsp_url) || szer <= 0 || wys <= 0 || (uint32_t)(szer * wys * 3 / 2) > ROZMIAR_OBRAZU) {
         fprintf(stderr, "[producent] zle argumenty\n");
         return 1;
     }
@@ -174,17 +175,26 @@ int main(int argc, char **argv) {
         }
     }
 
-    // --- odbiornik RTSP (serwer) ---
+    // --- odbiornik RTSP (serwer lokalny albo zewnetrzny strumien --rtsp-url) ---
     SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
     HANDLE czytaj_obraz = NULL, pisz_obraz = NULL;
     if (!CreatePipe(&czytaj_obraz, &pisz_obraz, &sa, bajty_klatki * 2)) return 1;
     SetHandleInformation(czytaj_obraz, HANDLE_FLAG_INHERIT, 0);
 
     char polecenie[4096];
-    int n = snprintf(polecenie, sizeof(polecenie),
+    int n;
+    if (rtsp_url) {
+        n = snprintf(polecenie, sizeof(polecenie), "ffmpeg -hide_banner -loglevel error -rtsp_transport tcp");
+        if (dlugosc) n += snprintf(polecenie + n, sizeof(polecenie) - n, " -t %s", dlugosc);
+        n += snprintf(polecenie + n, sizeof(polecenie) - n,
+                      " -i \"%s\" -map 0:v:0 -vf scale=%d:%d -r %s -pix_fmt yuv420p -f rawvideo pipe:1",
+                      rtsp_url, szer, wys, fps);
+    } else {
+        n = snprintf(polecenie, sizeof(polecenie),
                      "ffmpeg -hide_banner -loglevel error -rtsp_flags listen -i rtsp://127.0.0.1:%d/film "
                      "-map 0:v:0 -vf scale=%d:%d -r %s -pix_fmt yuv420p -f rawvideo pipe:1",
                      port, szer, wys, fps);
+    }
     if (z_dzwiekiem) {
         snprintf(polecenie + n, sizeof(polecenie) - n, " -map 0:a:0 -vn -ac 1 -ar 16000 -f s16le -y \"%s\"",
                  nazwa_rury_dzwieku);
@@ -199,44 +209,46 @@ int main(int argc, char **argv) {
     HANDLE watek = NULL;
     if (z_dzwiekiem) watek = CreateThread(NULL, 0, watek_dzwieku, NULL, 0, NULL);
 
-    // --- nadajnik RTSP: plik -> strumien ---
-    // odbiornik potrzebuje chwili na otwarcie portu, wiec probujemy kilka razy
-    n = snprintf(polecenie, sizeof(polecenie), "ffmpeg -hide_banner -loglevel error -i \"%s\"", film);
-    if (z_dzwiekiem && plik_mp3) {
-        n += snprintf(polecenie + n, sizeof(polecenie) - n, " -i \"%s\" -map 0:v:0 -map 1:a:0", plik_mp3);
-    } else if (z_dzwiekiem) {
-        n += snprintf(polecenie + n, sizeof(polecenie) - n, " -map 0:v:0 -map 0:a:0");
-    } else {
-        n += snprintf(polecenie + n, sizeof(polecenie) - n, " -map 0:v:0");
-    }
-    if (dlugosc) n += snprintf(polecenie + n, sizeof(polecenie) - n, " -t %s", dlugosc);
-    snprintf(polecenie + n, sizeof(polecenie) - n,
-             " -c:v copy -c:a aac -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:%d/film", port);
-
-    PROCESS_INFORMATION nadajnik;
-    bool polaczony = false;
-    for (int proba = 0; proba < 50 && !polaczony; ++proba) {
-        Sleep(200);
-        if (!uruchom(polecenie, NULL, &nadajnik)) break;
-        // jak nadajnik od razu sie konczy, odbiornik jeszcze nie slucha
-        if (WaitForSingleObject(nadajnik.hProcess, 300) == WAIT_TIMEOUT) {
-            polaczony = true;
+    // --- nadajnik RTSP: plik -> strumien (pomijany przy zewnetrznym --rtsp-url) ---
+    PROCESS_INFORMATION nadajnik = {0};
+    if (!rtsp_url) {
+        // odbiornik potrzebuje chwili na otwarcie portu, wiec probujemy kilka razy
+        n = snprintf(polecenie, sizeof(polecenie), "ffmpeg -hide_banner -loglevel error -i \"%s\"", film);
+        if (z_dzwiekiem && plik_mp3) {
+            n += snprintf(polecenie + n, sizeof(polecenie) - n, " -i \"%s\" -map 0:v:0 -map 1:a:0", plik_mp3);
+        } else if (z_dzwiekiem) {
+            n += snprintf(polecenie + n, sizeof(polecenie) - n, " -map 0:v:0 -map 0:a:0");
         } else {
-            DWORD kod = 1;
-            GetExitCodeProcess(nadajnik.hProcess, &kod);
-            CloseHandle(nadajnik.hProcess);
-            CloseHandle(nadajnik.hThread);
-            if (kod == 0) {
-                // bardzo krotki film zdazyl sie wyslac w calosci
-                memset(&nadajnik, 0, sizeof(nadajnik));
+            n += snprintf(polecenie + n, sizeof(polecenie) - n, " -map 0:v:0");
+        }
+        if (dlugosc) n += snprintf(polecenie + n, sizeof(polecenie) - n, " -t %s", dlugosc);
+        snprintf(polecenie + n, sizeof(polecenie) - n,
+                 " -c:v copy -c:a aac -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:%d/film", port);
+
+        bool polaczony = false;
+        for (int proba = 0; proba < 50 && !polaczony; ++proba) {
+            Sleep(200);
+            if (!uruchom(polecenie, NULL, &nadajnik)) break;
+            // jak nadajnik od razu sie konczy, odbiornik jeszcze nie slucha
+            if (WaitForSingleObject(nadajnik.hProcess, 300) == WAIT_TIMEOUT) {
                 polaczony = true;
+            } else {
+                DWORD kod = 1;
+                GetExitCodeProcess(nadajnik.hProcess, &kod);
+                CloseHandle(nadajnik.hProcess);
+                CloseHandle(nadajnik.hThread);
+                memset(&nadajnik, 0, sizeof(nadajnik));
+                if (kod == 0) {
+                    // bardzo krotki film zdazyl sie wyslac w calosci
+                    polaczony = true;
+                }
             }
         }
-    }
-    if (!polaczony) {
-        TerminateProcess(odbiornik.hProcess, 1);
-        zglos_blad("nie udalo sie wyslac filmu jako strumien RTSP");
-        return 1;
+        if (!polaczony) {
+            TerminateProcess(odbiornik.hProcess, 1);
+            zglos_blad("nie udalo sie wyslac filmu jako strumien RTSP");
+            return 1;
+        }
     }
 
     // --- klatki ze strumienia do pamieci ---
@@ -273,7 +285,7 @@ int main(int argc, char **argv) {
     CloseHandle(czytaj_obraz);
 
     DWORD kod_odbiornika = kod_wyjscia(&odbiornik);
-    DWORD kod_nadajnika = nadajnik.hProcess ? kod_wyjscia(&nadajnik) : 0;
+    DWORD kod_nadajnika = (!rtsp_url && nadajnik.hProcess) ? kod_wyjscia(&nadajnik) : 0;
     if (watek) {
         WaitForSingleObject(watek, INFINITE);
         CloseHandle(watek);

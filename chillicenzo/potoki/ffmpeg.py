@@ -84,16 +84,19 @@ def na_liczbe(tekst):
         return None
 
 
-# odczytanie informacji o filmie
-def odczytaj_film(sciezka):
+# odczytanie informacji o filmie (lub strumieniu RTSP przy wymagaj_dlugosci=False)
+def odczytaj_film(sciezka, wymagaj_dlugosci=True):
     # pytamy ffprobe o kodek, rozdzielczosc i dlugosc
+    polecenie = ["ffprobe", "-v", "error"]
+    if str(sciezka).startswith("rtsp://"):
+        polecenie += ["-rtsp_transport", "tcp"]
+    polecenie += [
+        "-select_streams", "v:0",
+        "-show_entries", "stream=codec_name,width,height,duration,r_frame_rate,avg_frame_rate:format=duration",
+        "-of", "json", str(sciezka),
+    ]
     try:
-        wynik = subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", "v:0",
-             "-show_entries", "stream=codec_name,width,height,duration,r_frame_rate,avg_frame_rate:format=duration",
-             "-of", "json", str(sciezka)],
-            capture_output=True, text=True, timeout=LIMIT_CZASU,
-        )
+        wynik = subprocess.run(polecenie, capture_output=True, text=True, timeout=LIMIT_CZASU)
     except FileNotFoundError:
         # nie ma ffprobe na komputerze albo nie ma go w PATH
         raise BladFilmu("Nie znaleziono programu ffprobe. Zainstaluj FFmpeg i dodaj go do PATH.")
@@ -121,7 +124,7 @@ def odczytaj_film(sciezka):
     dlugosc = na_liczbe(dane.get("format", {}).get("duration"))
     if dlugosc is None:
         dlugosc = na_liczbe(obraz.get("duration"))
-    if dlugosc is None:
+    if dlugosc is None and wymagaj_dlugosci:
         raise BladFilmu("Nie udało się ustalić długości filmu. Plik może być uszkodzony.")
 
     # bez rozdzielczosci tez nic nie zrobimy
@@ -277,12 +280,12 @@ def czytaj_klatki_w_tle(sciezka, szerokosc, wysokosc, fps=None):
 
 # czy film ma sciezke dzwiekowa
 def ma_dzwiek(sciezka):
+    polecenie = ["ffprobe", "-v", "error"]
+    if str(sciezka).startswith("rtsp://"):
+        polecenie += ["-rtsp_transport", "tcp"]
+    polecenie += ["-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", str(sciezka)]
     try:
-        wynik = subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index",
-             "-of", "csv=p=0", str(sciezka)],
-            capture_output=True, text=True, timeout=LIMIT_CZASU,
-        )
+        wynik = subprocess.run(polecenie, capture_output=True, text=True, timeout=LIMIT_CZASU)
     except FileNotFoundError:
         raise BladFilmu("Nie znaleziono programu ffprobe. Zainstaluj FFmpeg i dodaj go do PATH.")
     except subprocess.TimeoutExpired:
@@ -332,6 +335,10 @@ def czy_nvenc():
 
 
 # ustawienia kodera obrazu
+# kodek audio w wynikowych plikach MP4/MOV
+KODEK_AUDIO = ["-c:a", "libmp3lame", "-b:a", "192k"]
+
+
 # karta graficzna koduje 4K kilka razy szybciej i nie zabiera procesora (Whisper liczy w tym czasie)
 def opcje_kodera(szerokosc, wysokosc):
     if max(szerokosc, wysokosc) <= MAKS_BOK_KARTY and czy_nvenc():
@@ -373,7 +380,7 @@ class ZapisFilmu:
             polecenie += opcje_kodera(rozdzielczosc[0], rozdzielczosc[1])
         else:
             polecenie += opcje_kodera(szerokosc, wysokosc)
-        polecenie += ["-pix_fmt", "yuv420p", "-c:a", "aac"]
+        polecenie += ["-pix_fmt", "yuv420p", *KODEK_AUDIO]
         if dlugosc is not None:
             polecenie += ["-t", f"{dlugosc:.3f}"]
         else:
@@ -465,11 +472,11 @@ def dolacz_dzwiek(sciezka_obrazu, sciezka_dzwieku, sciezka_wyniku, filtr_dzwieku
     if kopiuj:
         polecenie += ["-c:a", "copy", str(sciezka_wyniku)]
     else:
-        polecenie += ["-c:a", "aac", str(sciezka_wyniku)]
+        polecenie += [*KODEK_AUDIO, str(sciezka_wyniku)]
     uruchom_ffmpeg(polecenie, "Nie udało się dołączyć dźwięku: ")
 
 
-# sam dzwiek z filmu po filtrze (zmiana glosu, wyciszenia) do osobnego pliku (AAC, np. .m4a)
+# sam dzwiek z filmu po filtrze (zmiana glosu, wyciszenia) do osobnego pliku (MP3)
 # robimy to zaraz po rozpoznaniu mowy, rownolegle z klatkami, a na koncu zostaje tylko dolaczenie (ok. 0,1 s)
 # zwraca False, jak film nie ma dzwieku (wtedy pliku nie ma)
 def przygotuj_dzwiek(sciezka_filmu, sciezka_dzwieku, filtr_dzwieku=None):
@@ -478,7 +485,7 @@ def przygotuj_dzwiek(sciezka_filmu, sciezka_dzwieku, filtr_dzwieku=None):
     polecenie = ["ffmpeg", "-y", "-v", "error", "-i", str(sciezka_filmu), "-map", "0:a:0", "-vn"]
     if filtr_dzwieku is not None:
         polecenie += ["-af", filtr_dzwieku]
-    polecenie += ["-c:a", "aac", str(sciezka_dzwieku)]
+    polecenie += [*KODEK_AUDIO, str(sciezka_dzwieku)]
     uruchom_ffmpeg(polecenie, "Nie udało się przygotować dźwięku: ")
     return True
 

@@ -22,10 +22,26 @@ MODEL_SPACY = "pl_core_news_lg"
 # dokladniejsze dekodowanie (5 zamiast 1), przy calym pliku prawie nie wydluza pracy
 DOKLADNOSC_WHISPERA = 5
 # ile watkow procesora dostaje Whisper (domyslnie bral 8 z 12 i spowalnial obraz liczony w tym samym czasie;
-# na 4 watkach i tak konczy dlugo przed obrazem)
-WATKI_WHISPERA = 4
+# na 4 watkach i tak konczy dlugo przed obrazem; mozna nadpisac przez CHILLICENZO_WATKI_AUDIO)
+WATKI_WHISPERA = int(os.environ.get("CHILLICENZO_WATKI_AUDIO") or "4")
+
+
+def pobierz_watki_audio(watki=None):
+    """Zwraca liczbe watkow CPU dla Whispera z argumentu, env CHILLICENZO_WATKI_AUDIO lub WATKI_WHISPERA."""
+    if watki is not None:
+        return max(1, int(watki))
+    env = os.environ.get("CHILLICENZO_WATKI_AUDIO")
+    if env:
+        return max(1, int(env))
+    return max(1, int(WATKI_WHISPERA))
 # margines wyciszenia z kazdej strony (sekundy), bo czasy slow z Whispera sa przyblizone
 MARGINES = 0.25
+# domyslna zakladka miedzy chunkami w trybie strumieniowym (sekundy)
+DOMYSLNA_ZAKLADKA = 0.75
+# domyslny tryb maskowania danych osobowych w dzwieku ("beep" = ton 1 kHz, "silence" = cisza)
+DOMYSLNY_TRYB_CENZURY = "beep"
+CZESTOTLIWOSC_BEEPA = 1000
+AMPLITUDA_BEEPA = 0.4
 # na karcie graficznej NVIDIA (CUDA) Whisper rozpoznaje 39 s mowy w ok. 6 s zamiast 45 s na procesorze
 # i nie zabiera procesora obrazowi; int8_float16 = najszybszy typ na karcie, wynik taki sam
 TYP_NA_KARCIE = "int8_float16"
@@ -80,7 +96,7 @@ def silnik_na_karcie(AudioCensorEngine):
 
 
 # wczytanie modelu (Whisper pobiera sie sam przy pierwszym uzyciu)
-def zrob_silnik_audio():
+def zrob_silnik_audio(watki=None):
     try:
         import faster_whisper  # noqa: F401 tylko sprawdzamy, czy jest
         import spacy
@@ -92,15 +108,16 @@ def zrob_silnik_audio():
         raise BrakModeluMowy(f"Brak polskiego modelu spaCy. Uruchom: python -m spacy download {MODEL_SPACY}")
     # model sam wczytuje Whispera i spaCy dopiero przy pierwszym filmie, wtedy wyglada to jak zawieszenie
     # wiec wczytujemy je od razu (pierwszy raz Whisper jeszcze sie pobiera, ok. 480 MB)
+    liczba_watkow = pobierz_watki_audio(watki)
     start = time.time()
     silnik = silnik_na_karcie(AudioCensorEngine)
     if silnik is None:
-        silnik = AudioCensorEngine(beam_size=DOKLADNOSC_WHISPERA, cpu_threads=WATKI_WHISPERA)
+        silnik = AudioCensorEngine(beam_size=DOKLADNOSC_WHISPERA, cpu_threads=liczba_watkow)
         try:
             silnik.whisper
         except RuntimeError as blad:
             raise BrakModeluMowy(str(blad))
-        log.info("Whisper wczytany w %.1f s (procesor)", time.time() - start)
+        log.info("Whisper wczytany w %.1f s (procesor, %d watki)", time.time() - start, liczba_watkow)
     else:
         log.info("Whisper wczytany w %.1f s (karta graficzna)", time.time() - start)
     start = time.time()
@@ -118,6 +135,8 @@ def polacz_przedzialy(przedzialy):
             ostatni["end_sec"] = max(ostatni["end_sec"], p["end_sec"])
             if p["entity_type"] not in ostatni["entity_type"]:
                 ostatni["entity_type"] += "+" + p["entity_type"]
+            if "slowa" in ostatni or "slowa" in p:
+                ostatni["slowa"] = max(ostatni.get("slowa", 0), p.get("slowa", 0))
         else:
             wynik.append(dict(p))
     return wynik
@@ -131,6 +150,25 @@ def ile_slow_w_przedziale(slowa, przedzial):
         if przedzial["start_sec"] <= srodek <= przedzial["end_sec"]:
             ile += 1
     return ile
+
+
+# wspolna detekcja PII (spaCy + wzorce + reguly.py) na liscie slow z czasami
+def _wykryj_pii_w_slowach(silnik, slowa):
+    start = time.time()
+    przedzialy = [s.to_dict() for s in silnik._pii.detect(slowa)]
+    przedzialy += dodatkowe_dane_osobowe(slowa)
+    przedzialy = [p for p in przedzialy if p.get("censor", True)]
+
+    for p in przedzialy:
+        p["start_sec"] = max(0.0, p["start_sec"] - MARGINES)
+        p["end_sec"] = p["end_sec"] + MARGINES
+    przedzialy = polacz_przedzialy(przedzialy)
+    for p in przedzialy:
+        p["slowa"] = ile_slow_w_przedziale(slowa, p)
+    # tylko rodzaje, bez samych slow (to sa dane osobowe)
+    log.info("Dane osobowe w mowie: %d przedzialow (%s), szukanie %.1f s", len(przedzialy),
+             ", ".join(p["entity_type"] for p in przedzialy), time.time() - start)
+    return przedzialy
 
 
 # przedzialy z danymi osobowymi w dzwieku filmu (albo w osobnym pliku MP3)
@@ -154,42 +192,78 @@ def znajdz_w_probkach(silnik, probki):
         raise BrakModeluMowy(str(blad))
 
     log.info("Mowa rozpoznana w %.1f s, slow: %d", time.time() - start, len(slowa))
+    return _wykryj_pii_w_slowach(silnik, slowa)
+
+
+# strumieniowe wykrywanie PII na kolejnym chunku PCM (float32, 16 kHz mono) z zachowaniem zakladki per stream_id
+def wykryj_w_kawalku(silnik, probki, start_sec, stream_id="default", overlap_sec=DOMYSLNA_ZAKLADKA):
+    if probki is None or len(probki) == 0:
+        return []
+    probki = np.asarray(probki, dtype=np.float32)
+    state = silnik._get_state(stream_id)
+
+    if state.overlap_pcm.size > 0:
+        combined_pcm = np.concatenate([state.overlap_pcm, probki])
+        combined_offset = state.overlap_start_sec
+    else:
+        combined_pcm = probki
+        combined_offset = float(start_sec)
+
+    overlap_samples = max(0, int(round(overlap_sec * CZESTOTLIWOSC)))
+    chunk_end_sec = float(start_sec) + len(probki) / CZESTOTLIWOSC
+    if overlap_samples > 0:
+        if len(combined_pcm) > overlap_samples:
+            state.overlap_pcm = combined_pcm[-overlap_samples:].copy()
+        else:
+            state.overlap_pcm = combined_pcm.copy()
+        state.overlap_start_sec = chunk_end_sec - len(state.overlap_pcm) / CZESTOTLIWOSC
+    else:
+        state.overlap_pcm = np.empty(0, dtype=np.float32)
+        state.overlap_start_sec = chunk_end_sec
+
     start = time.time()
-    przedzialy = [s.to_dict() for s in silnik._pii.detect(slowa)]
-    przedzialy += dodatkowe_dane_osobowe(slowa)
-    przedzialy = [p for p in przedzialy if p.get("censor", True)]
+    try:
+        slowa = silnik._transcribe_pcm(combined_pcm, combined_offset)
+    except RuntimeError as blad:
+        raise BrakModeluMowy(str(blad))
 
-    for p in przedzialy:
-        p["start_sec"] = max(0.0, p["start_sec"] - MARGINES)
-        p["end_sec"] = p["end_sec"] + MARGINES
-    przedzialy = polacz_przedzialy(przedzialy)
-    for p in przedzialy:
-        p["slowa"] = ile_slow_w_przedziale(slowa, p)
-    # tylko rodzaje, bez samych slow (to sa dane osobowe)
-    log.info("Dane osobowe w mowie: %d przedzialow (%s), szukanie %.1f s", len(przedzialy),
-             ", ".join(p["entity_type"] for p in przedzialy), time.time() - start)
-    return przedzialy
+    slowa = [s for s in slowa if s.end > state.processed_up_to_sec]
+    state.processed_up_to_sec = max(state.processed_up_to_sec, chunk_end_sec - overlap_sec)
+    log.debug("Chunk %.2f-%.2f s: slow=%d, transkrypcja %.2f s",
+              start_sec, chunk_end_sec, len(slowa), time.time() - start)
+    if not slowa:
+        return []
+    return _wykryj_pii_w_slowach(silnik, slowa)
 
 
-# filtr ffmpeg dla dzwieku: najpierw zmiana wysokosci glosu, potem wyciszenie przedzialow
-# kolejnosc jest wazna: rubberband lekko rozmywa dzwiek w czasie, wiec wyciszamy dopiero po nim,
-# inaczej na brzegach wyciszenia slychac resztki slow
+# filtr ffmpeg dla dzwieku: najpierw zmiana wysokosci glosu, potem maskowanie przedzialow
+# kolejnosc jest wazna: rubberband lekko rozmywa dzwiek w czasie, wiec cenzurujemy dopiero po nim,
+# inaczej na brzegach slychac resztki slow albo ton beep zostaje znieksztalcony
+# tryb="beep" naklada ton 1 kHz, tryb="silence" calkowicie wycisza
 # zwraca tekst do opcji -af albo None, jak nie ma nic do zrobienia
-def filtr_dzwieku(przedzialy, poltony):
+def filtr_dzwieku(przedzialy, poltony, tryb=DOMYSLNY_TRYB_CENZURY):
+    if tryb not in ("beep", "silence"):
+        raise ValueError(f"Nieznany tryb cenzury dzwieku: {tryb}")
     filtry = []
 
     # zmiana wysokosci bez zmiany tempa, 12 poltonow = dwa razy wyzej
     if poltony != 0:
         filtry.append(f"rubberband=pitch={2 ** (poltony / 12):.5f}")
 
-    # wyciszenie: volume=0 tylko w czasie przedzialow
+    # cenzura w przedzialach PII
     warunki = []
     for przedzial in przedzialy:
         if przedzial.get("censor", True):
             warunki.append(f"between(t,{przedzial['start_sec']:.3f},{przedzial['end_sec']:.3f})")
     if warunki:
+        wyrazenie = "+".join(warunki)
         # apostrofy, bo przecinki w srodku wyrazenia oddzielalyby filtry
-        filtry.append("volume=enable='" + "+".join(warunki) + "':volume=0")
+        if tryb == "silence":
+            filtry.append(f"volume=enable='{wyrazenie}':volume=0")
+        else:
+            filtry.append(
+                f"aeval='if({wyrazenie},{AMPLITUDA_BEEPA}*sin(2*PI*{CZESTOTLIWOSC_BEEPA}*t),val(ch))':c=same"
+            )
 
     if not filtry:
         return None

@@ -91,7 +91,7 @@ def przetworz_film(wejscie, wyjscie, ustawienia, silnik, wektor_reportera, poste
     mowa = None
     plik_dzwieku = None
     if ustawienia.moduluj_glos:
-        plik_dzwieku = wyjscie.with_name(wyjscie.stem + "_dzwiek.m4a")
+        plik_dzwieku = wyjscie.with_name(wyjscie.stem + "_dzwiek.mp3")
         mowa = RozpoznawanieMowy(silnik_audio, zrodlo_dzwieku, plik_dzwieku, ustawienia.przesuniecie_poltonow)
         mowa.start()
         # obraz zapisujemy najpierw bez dzwieku, bo filtr (wyciszenia) bedzie znany dopiero po rozpoznaniu mowy

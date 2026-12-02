@@ -82,6 +82,7 @@ static const char *g_plik_statystyk;
 static bool g_start = false;
 static bool g_koniec_zrodla = false;
 static bool g_dokoncz_wyslane = false;
+static bool g_dokoncz_audio_wyslane = false;
 static uint64_t g_liczba_klatek = 0;
 static uint64_t g_kawalki_dzwieku = 0;
 static uint64_t g_kawalki_zrobione = 0;
@@ -500,14 +501,17 @@ int main(int argc, char **argv) {
             fflush(stdout);
         }
 
-        // wszystkie klatki zapisane i dzwiek oddany: wyjscie i mowa koncza swoja prace
-        if (g_koniec_zrodla && !g_dokoncz_wyslane && g_zapisane == g_liczba_klatek &&
-            g_kawalki_zrobione == g_kawalki_dzwieku) {
-            g_dokoncz_wyslane = true;
-            wyslij_proste(ROLA_WYJSCIE, WIAD_DOKONCZ);
+        // po koncu zrodla i odebraniu wszystkich kawalkow dzwieku: mowa konczy od razu (nie czeka na koniec wideo)
+        if (g_koniec_zrodla && !g_dokoncz_audio_wyslane && g_kawalki_zrobione == g_kawalki_dzwieku) {
+            g_dokoncz_audio_wyslane = true;
             wyslij_proste(ROLA_AUDIO, WIAD_DOKONCZ);
         }
-        if (g_dokoncz_wyslane && wszystko_dokonczone()) break;
+        // wszystkie klatki zapisane: wyjscie konczy swoja prace
+        if (g_koniec_zrodla && !g_dokoncz_wyslane && g_zapisane == g_liczba_klatek) {
+            g_dokoncz_wyslane = true;
+            wyslij_proste(ROLA_WYJSCIE, WIAD_DOKONCZ);
+        }
+        if (g_dokoncz_wyslane && g_dokoncz_audio_wyslane && wszystko_dokonczone()) break;
     }
 
     double sekundy = (GetTickCount64() - start_strumienia) / 1000.0;

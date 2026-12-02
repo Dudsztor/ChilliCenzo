@@ -16,7 +16,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from chillicenzo.potoki.wideo.twarze import BLOKADA_KARTY, KARTA_GRAFICZNA, BrakDetektora
+from chillicenzo.potoki.wideo.twarze import BLOKADA_KARTY, BrakDetektora, pobierz_id_karty
 
 # co ktora klatke szukamy tekstu (wykrywanie w 1080p trwa ok. 45 ms i zajmuje karte, na ktorej licza tez twarze)
 # 8 zamiast 3: ramki i tak trzymamy przed i po wykryciu (patrz TekstWTle), a co 5 i co 6 klatek
@@ -61,7 +61,7 @@ ODSTEP_LINIJEK = 1.5
 
 
 # wczytanie modelu (jest w paczce rapidocr_onnxruntime, nic sie nie pobiera)
-def zrob_detektor_tekstu():
+def zrob_detektor_tekstu(gpu_id=None):
     try:
         from rapidocr_onnxruntime import RapidOCR
     except ImportError:
@@ -71,7 +71,7 @@ def zrob_detektor_tekstu():
     # odczyt na procesorze: dla 1-2 malych wycinkow jest tak samo szybki, a nie zajmuje karty
     # (na karcie kazdy wycinek o innej szerokosci to nowe przeliczanie modelu przez DirectML)
     # cls (obracanie napisow) nie jest potrzebne
-    return DetektorTekstu(lambda: RapidOCR(det_use_dml=False, rec_use_dml=False, use_cls=False))
+    return DetektorTekstu(lambda: RapidOCR(det_use_dml=False, rec_use_dml=False, use_cls=False), gpu_id=gpu_id)
 
 
 # model wykrywania z RapidOCR, ktory przyjmuje zwykla klatke (bajty 0-255, wiersze x kolumny x BGR)
@@ -109,8 +109,9 @@ def model_z_bajtami():
 # rozmiarow (np. po filmie 1080p film 576p), zostawal na stale ok. 2,5 razy wolniejszy (88 -> 35 kl/s)
 class DetektorTekstu:
     # zrob_ocr = funkcja tworzaca RapidOCR (odczyt i obrobka wyniku wykrywania)
-    def __init__(self, zrob_ocr):
+    def __init__(self, zrob_ocr, gpu_id=None):
         self.ocr = zrob_ocr()
+        self.gpu_id = gpu_id
         self.model = None  # model wykrywania z wejsciem w bajtach (robiony przy pierwszym uzyciu)
         self.sesje = {}  # (szer, wys) -> sesja wykrywania na karcie
 
@@ -123,9 +124,10 @@ class DetektorTekstu:
                 self.model = model_z_bajtami()
             opcje = ort.SessionOptions()
             opcje.log_severity_level = 3
+            device_id = pobierz_id_karty(self.gpu_id)
             self.sesje[rozmiar] = ort.InferenceSession(
                 self.model, sess_options=opcje,
-                providers=[("DmlExecutionProvider", {"device_id": KARTA_GRAFICZNA}), "CPUExecutionProvider"],
+                providers=[("DmlExecutionProvider", {"device_id": device_id}), "CPUExecutionProvider"],
             )
         return self.sesje[rozmiar]
 
