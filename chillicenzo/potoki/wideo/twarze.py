@@ -1,6 +1,8 @@
 # twarze: nasz model z face_censor_engine.py (wykrywanie, sledzenie, rozpoznawanie reportera, rozmycie)
 # tutaj tylko jego tworzenie i wektor cech reportera
 
+import ctypes
+import logging
 import os
 import threading
 from pathlib import Path
@@ -8,18 +10,103 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-# ktora karta graficzna (DirectML), u nas 0 to RTX 3060 (albo zmienna CHILLICENZO_GPU_ID)
-KARTA_GRAFICZNA = int(os.environ.get("CHILLICENZO_GPU_ID") or "0")
+log = logging.getLogger(__name__)
+
+# domyslna karta DirectML: None = automatyczny wybor dyskretnego GPU przez DXGI (albo zmienna CHILLICENZO_GPU_ID)
+_env_gpu = os.environ.get("CHILLICENZO_GPU_ID")
+KARTA_GRAFICZNA = int(_env_gpu) if _env_gpu else None
+_WYKRYTE_GPU_DML = None
+
+
+def wykryj_najlepsze_gpu_dml():
+    """Zwraca indeks adaptera DXGI o najwiekszej dedykowanej pamieci VRAM (pomija renderery programowe)."""
+    global _WYKRYTE_GPU_DML
+    if _WYKRYTE_GPU_DML is not None:
+        return _WYKRYTE_GPU_DML
+    if os.name != "nt":
+        _WYKRYTE_GPU_DML = 0
+        return 0
+    try:
+        import ctypes.wintypes as wt
+
+        class _LUID(ctypes.Structure):
+            _fields_ = [("LowPart", wt.DWORD), ("HighPart", wt.LONG)]
+
+        class _DXGI_ADAPTER_DESC1(ctypes.Structure):
+            _fields_ = [
+                ("Description", wt.WCHAR * 128),
+                ("VendorId", wt.UINT),
+                ("DeviceId", wt.UINT),
+                ("SubSysId", wt.UINT),
+                ("Revision", wt.UINT),
+                ("DedicatedVideoMemory", ctypes.c_size_t),
+                ("DedicatedSystemMemory", ctypes.c_size_t),
+                ("SharedSystemMemory", ctypes.c_size_t),
+                ("AdapterLuid", _LUID),
+                ("Flags", wt.UINT),
+            ]
+
+        dxgi = ctypes.windll.dxgi
+        iid_factory1 = (ctypes.c_ubyte * 16)(
+            0x78, 0xAE, 0x0A, 0x77, 0x6F, 0xF2, 0xBA, 0x4D,
+            0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87,
+        )
+        factory = ctypes.c_void_p()
+        if dxgi.CreateDXGIFactory1(iid_factory1, ctypes.byref(factory)) != 0 or not factory.value:
+            _WYKRYTE_GPU_DML = 0
+            return 0
+
+        vtbl = ctypes.cast(
+            ctypes.cast(factory, ctypes.POINTER(ctypes.c_void_p))[0],
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        release = ctypes.WINFUNCTYPE(wt.ULONG, ctypes.c_void_p)
+        enum_adapters1 = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wt.UINT, ctypes.POINTER(ctypes.c_void_p))
+        get_desc1 = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_DXGI_ADAPTER_DESC1))
+
+        najlepszy_idx = 0
+        najlepszy_vram = -1
+        try:
+            idx = 0
+            while True:
+                adapter = ctypes.c_void_p()
+                if enum_adapters1(vtbl[12])(factory, idx, ctypes.byref(adapter)) != 0:
+                    break
+                try:
+                    avtbl = ctypes.cast(
+                        ctypes.cast(adapter, ctypes.POINTER(ctypes.c_void_p))[0],
+                        ctypes.POINTER(ctypes.c_void_p),
+                    )
+                    desc = _DXGI_ADAPTER_DESC1()
+                    if get_desc1(avtbl[10])(adapter, ctypes.byref(desc)) == 0:
+                        # flaga 2 = DXGI_ADAPTER_FLAG_SOFTWARE (np. Microsoft Basic Render Driver)
+                        if (desc.Flags & 2) == 0 and int(desc.DedicatedVideoMemory) > najlepszy_vram:
+                            najlepszy_vram = int(desc.DedicatedVideoMemory)
+                            najlepszy_idx = idx
+                finally:
+                    release(avtbl[2])(adapter)
+                idx += 1
+        finally:
+            release(vtbl[2])(factory)
+
+        _WYKRYTE_GPU_DML = najlepszy_idx
+        return najlepszy_idx
+    except Exception:
+        log.debug("Nie udalo sie wykryc adapterow DXGI, uzywam GPU 0", exc_info=True)
+        _WYKRYTE_GPU_DML = 0
+        return 0
 
 
 def pobierz_id_karty(gpu_id=None):
-    """Zwraca identyfikator GPU DirectML z argumentu, env CHILLICENZO_GPU_ID lub KARTA_GRAFICZNA."""
+    """Zwraca identyfikator GPU DirectML z argumentu, env CHILLICENZO_GPU_ID lub najlepszego adaptera DXGI."""
     if gpu_id is not None:
         return int(gpu_id)
     env = os.environ.get("CHILLICENZO_GPU_ID")
     if env:
         return int(env)
-    return int(KARTA_GRAFICZNA)
+    if KARTA_GRAFICZNA is not None:
+        return int(KARTA_GRAFICZNA)
+    return wykryj_najlepsze_gpu_dml()
 # DirectML wywraca caly program (access violation), jak dwa modele licza na karcie w tym samym momencie
 # z roznych watkow (twarze w glownym, tekst w osobnym), wiec na karte wchodzi naraz tylko jeden model
 BLOKADA_KARTY = threading.Lock()
@@ -100,8 +187,12 @@ def rozpoznawanie_na_karcie(model, gpu_id=None):
     import onnxruntime as ort
 
     device_id = pobierz_id_karty(gpu_id)
+    opcje = ort.SessionOptions()
+    opcje.enable_mem_pattern = False
+    opcje.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     model.session = ort.InferenceSession(
-        model.model_file, providers=[("DmlExecutionProvider", {"device_id": device_id}), "CPUExecutionProvider"]
+        model.model_file, sess_options=opcje,
+        providers=[("DmlExecutionProvider", {"device_id": device_id}), "CPUExecutionProvider"],
     )
     licz = model.get_feat
 
@@ -161,6 +252,8 @@ def zrob_silnik(gpu_id=None):
     silnik.rec_model.get_feat = rozpoznawanie_na_karcie(silnik.rec_model, gpu_id=device_id)
     # nasza pikselizacja zamiast tej z modelu (patrz KRATKI_TWARZY)
     silnik.apply_pixel_blur = rozmaz_twarz
+    dostawcy = silnik.det_model.session.get_providers() if hasattr(silnik.det_model, "session") else []
+    log.info("Twarze ONNX Runtime: %s (gpu=%d)", dostawcy[0] if dostawcy else "?", device_id)
     return silnik
 
 

@@ -147,7 +147,7 @@ flowchart TB
 | Zmienna | Domyślna wartość | Opis |
 | :--- | :--- | :--- |
 | `CHILLICENZO_BACKEND_AUDIO` | `auto` | Kolejność wyboru Whispera: `auto` (`cuda` → `vulkan` → `cpu`) lub wymuszenie `cuda` / `vulkan` / `cpu`. |
-| `CHILLICENZO_GPU_ID` | `0` (lub pierwsze GPU `uma=0` dla Vulkan) | Indeks karty graficznej dla `twarze`, `tekst` oraz `whisper-server.exe` (`-dev`). |
+| `CHILLICENZO_GPU_ID` | automatyczny (pierwsze GPU `uma=0` w Vulkan / największa pamięć VRAM DXGI w DirectML) | Indeks karty graficznej dla `twarze`, `tekst` (DirectML) oraz `whisper-server.exe` (`-dev`). |
 | `CHILLICENZO_MODEL_WHISPER` | `small` | Rozmiar modelu Whisper (`tiny`, `base`, `small`, `medium`). |
 | `CHILLICENZO_WATKI_AUDIO` | `4..8` (`cpu_count // 2`) | Liczba wątków CPU dla `faster-whisper` (tryb CPU). |
 | `CHILLICENZO_BEAM_CPU` | `1` | Parametr `beam_size` dla trybu CPU i Vulkan (`5` dla CUDA). |

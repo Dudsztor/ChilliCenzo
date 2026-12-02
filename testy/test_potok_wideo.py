@@ -775,15 +775,25 @@ def test_konfiguracja_gpu_i_watkow(monkeypatch):
     assert twarze.pobierz_id_karty(2) == 2
 
     wywolania_ort = []
+    opcje_ort = []
 
     class UdaneOrt:
+        class ExecutionMode:
+            ORT_SEQUENTIAL = 0
+
         class SessionOptions:
             log_severity_level = 0
+            enable_mem_pattern = True
+            execution_mode = None
 
         @staticmethod
         def InferenceSession(model, sess_options=None, providers=None):
             wywolania_ort.append(providers)
-            return types.SimpleNamespace(run=lambda *a, **k: None)
+            opcje_ort.append(sess_options)
+            return types.SimpleNamespace(
+                run=lambda *a, **k: None,
+                get_providers=lambda: ["DmlExecutionProvider"],
+            )
 
     monkeypatch.setitem(sys.modules, "onnxruntime", UdaneOrt)
 
@@ -826,6 +836,15 @@ def test_konfiguracja_gpu_i_watkow(monkeypatch):
     det_jawne.sesja_dla((640, 384))
     assert wywolania_ort[0][0] == ("DmlExecutionProvider", {"device_id": 1})
     assert wywolania_ort[1][0] == ("DmlExecutionProvider", {"device_id": 3})
+    assert opcje_ort[0].enable_mem_pattern is False
+    assert opcje_ort[0].execution_mode == UdaneOrt.ExecutionMode.ORT_SEQUENTIAL
+
+    # --- automatyczny wybor dyskretnego GPU przez DXGI gdy brak env i KARTA_GRAFICZNA=None ---
+    monkeypatch.delenv("CHILLICENZO_GPU_ID", raising=False)
+    monkeypatch.setattr(twarze, "KARTA_GRAFICZNA", None)
+    monkeypatch.setattr(twarze, "_WYKRYTE_GPU_DML", None)
+    monkeypatch.setattr(twarze, "wykryj_najlepsze_gpu_dml", lambda: 1)
+    assert twarze.pobierz_id_karty() == 1
 
     # --- glos: pobierz_watki_audio i zrob_silnik_audio ---
     monkeypatch.delenv("CHILLICENZO_WATKI_AUDIO", raising=False)

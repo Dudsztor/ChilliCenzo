@@ -7,6 +7,7 @@
 # wykrywamy co kilka klatek w osobnych watkach, a ramki trzymamy chwile przed i po wykryciu,
 # zeby rozmycie nie mrugalo (WF-10)
 
+import logging
 import re
 import time
 from collections import deque
@@ -17,6 +18,8 @@ import cv2
 import numpy as np
 
 from chillicenzo.potoki.wideo.twarze import BLOKADA_KARTY, BrakDetektora, pobierz_id_karty
+
+log = logging.getLogger(__name__)
 
 # co ktora klatke szukamy tekstu (wykrywanie w 1080p trwa ok. 45 ms i zajmuje karte, na ktorej licza tez twarze)
 # 8 zamiast 3: ramki i tak trzymamy przed i po wykryciu (patrz TekstWTle), a co 5 i co 6 klatek
@@ -145,11 +148,17 @@ class DetektorTekstu:
                 self.model = model_z_bajtami()
             opcje = ort.SessionOptions()
             opcje.log_severity_level = 3
+            opcje.enable_mem_pattern = False
+            opcje.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
             device_id = pobierz_id_karty(self.gpu_id)
-            self.sesje[rozmiar] = ort.InferenceSession(
+            sesja = ort.InferenceSession(
                 self.model, sess_options=opcje,
                 providers=[("DmlExecutionProvider", {"device_id": device_id}), "CPUExecutionProvider"],
             )
+            if not self.sesje and hasattr(sesja, "get_providers"):
+                dostawcy = sesja.get_providers()
+                log.info("Tekst ONNX Runtime: %s (gpu=%d)", dostawcy[0] if dostawcy else "?", device_id)
+            self.sesje[rozmiar] = sesja
         return self.sesje[rozmiar]
 
     # miejsca, ktore wygladaja na tekst: lista rogow (4 punkty, ramka moze byc pochylona)
