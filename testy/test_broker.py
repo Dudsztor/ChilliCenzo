@@ -94,6 +94,29 @@ def test_bez_twarzy_skalowanie(tmp_path):
     assert (info["szerokosc"], info["wysokosc"]) == (640, 480)
 
 
+# film z telefonu ze znacznikiem obrotu: wynik obrocony tak, jak pokazuje go odtwarzacz (nie do gory nogami)
+@pytest.mark.parametrize("kat, rozmiar", [(180, (320, 240)), (-90, (240, 320))])
+def test_obrocony_film(tmp_path, kat, rozmiar):
+    zwykly = tmp_path / "zwykly.mp4"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=10:duration=1",
+                    "-c:v", "libx264", "-crf", "0", "-pix_fmt", "yuv420p", str(zwykly)], check=True)
+    wejscie = tmp_path / "wej.mp4"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-display_rotation", str(kat), "-i", str(zwykly),
+                    "-c", "copy", str(wejscie)], check=True)
+    info = odczytaj_film(wejscie)
+    assert (info["szerokosc"], info["wysokosc"]) == rozmiar
+
+    ustawienia = UstawieniaZadania(rozmazuj_twarze=False, rozmazuj_tekst=False, moduluj_glos=False)
+    uruchom.przetworz_film(wejscie, tmp_path / "wyj.mp4", ustawienia)
+    wyjscie = odczytaj_film(tmp_path / "wyj.mp4")
+    assert (wyjscie["szerokosc"], wyjscie["wysokosc"], wyjscie["obrot"]) == (*rozmiar, 0)
+
+    # ffmpeg przy dekodowaniu pliku sam obraca obraz, wiec tak ma wygladac wynik
+    wzor = next(czytaj_klatki(wejscie, *rozmiar)).astype(np.float32)
+    wynik = next(czytaj_klatki(tmp_path / "wyj.mp4", *rozmiar)).astype(np.float32)
+    assert np.abs(wzor - wynik).mean() < 10
+
+
 # osobny MP3: dzwiek ze strumienia (MP3) idzie do mowy, wynik ma dlugosc obrazu
 def test_osobny_mp3(tmp_path):
     wejscie = zrob_film(tmp_path / "wej.mp4")

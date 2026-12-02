@@ -135,6 +135,12 @@ int main(int argc, char **argv) {
     bool z_dzwiekiem = atoi(argument(argc, argv, "--audio", "0")) != 0;
     int port = atoi(argument(argc, argv, "--port", "8554"));
     const char *dlugosc = argument(argc, argv, "--dlugosc", NULL);
+    // obrot filmu z telefonu (0, 90, 180, 270): RTSP z -c:v copy gubi znacznik obrotu, wiec obracamy sami
+    int obrot = atoi(argument(argc, argv, "--obrot", "0"));
+    const char *filtr_obrotu = "";
+    if (obrot == 90) filtr_obrotu = "transpose=clock,";
+    else if (obrot == 180) filtr_obrotu = "hflip,vflip,";
+    else if (obrot == 270) filtr_obrotu = "transpose=cclock,";
     if ((!film && !rtsp_url) || szer <= 0 || wys <= 0 || (uint32_t)(szer * wys * 3 / 2) > ROZMIAR_OBRAZU) {
         fprintf(stderr, "[producent] zle argumenty\n");
         return 1;
@@ -192,8 +198,8 @@ int main(int argc, char **argv) {
     } else {
         n = snprintf(polecenie, sizeof(polecenie),
                      "ffmpeg -hide_banner -loglevel error -rtsp_flags listen -i rtsp://127.0.0.1:%d/film "
-                     "-map 0:v:0 -vf scale=%d:%d -r %s -pix_fmt yuv420p -f rawvideo pipe:1",
-                     port, szer, wys, fps);
+                     "-map 0:v:0 -vf %sscale=%d:%d -r %s -pix_fmt yuv420p -f rawvideo pipe:1",
+                     port, filtr_obrotu, szer, wys, fps);
     }
     if (z_dzwiekiem) {
         snprintf(polecenie + n, sizeof(polecenie) - n, " -map 0:a:0 -vn -ac 1 -ar 16000 -f s16le -y \"%s\"",

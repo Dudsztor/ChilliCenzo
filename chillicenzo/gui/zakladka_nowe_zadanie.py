@@ -6,7 +6,7 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
-    QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QRadioButton, QVBoxLayout, QWidget,
+    QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QVBoxLayout, QWidget,
 )
 
 from chillicenzo.dane import magazyn, reporterzy
@@ -32,21 +32,17 @@ class WatekZadania(QThread):
     blad = Signal(str)
     gotowe = Signal(dict)  # dane filmu po przetworzeniu
 
-    # film = slownik wgranego filmu z listy albo None, wtedy wgrywamy plik ze sciezki
+    # film = slownik wgranego filmu z listy
     # sciezka_mp3 = osobny dzwiek (obraz z filmu, dzwiek z MP3) albo None
-    def __init__(self, film, sciezka, ustawienia, sciezka_mp3=None):
+    def __init__(self, film, ustawienia, sciezka_mp3=None):
         super().__init__()
         self.film = film
-        self.sciezka = sciezka
         self.ustawienia = ustawienia
         self.sciezka_mp3 = sciezka_mp3
 
     def run(self):
         try:
-            if self.film is None:
-                film = zadania.utworz_zadanie(self.sciezka, self.ustawienia, sciezka_mp3=self.sciezka_mp3)
-            else:
-                film = zadania.ustaw_zadanie(self.film, self.ustawienia, sciezka_mp3=self.sciezka_mp3)
+            film = zadania.ustaw_zadanie(self.film, self.ustawienia, sciezka_mp3=self.sciezka_mp3)
             # zglaszamy 0%, zeby tabela mogla juz pokazac zadanie
             self.postep.emit(0)
             film = zadania.przetworz_zadanie(film, self.ustawienia, self.postep.emit)
@@ -66,28 +62,15 @@ class ZakladkaNoweZadanie(QWidget):
         self.filmy = []  # wgrane filmy do wyboru
         self.lista_reporterow = []
 
-        # --- zrodlo: wgrany film albo nowy plik ---
-        self.przycisk_z_listy = QRadioButton("&Wgrany film:")
-        self.przycisk_nowy = QRadioButton("&Nowy plik:")
-        self.przycisk_z_listy.setChecked(True)
-
+        # --- zrodlo: film wgrany w zakladce "Zadania" ---
         self.pole_film = QComboBox()
         self.pole_film.setAccessibleName("Film z listy wgranych")
 
-        self.pole_plik = QLineEdit()
-        self.pole_plik.setReadOnly(True)
-        self.pole_plik.setAccessibleName("Nowy plik z dysku")
-        przycisk_plik = QPushButton("Wybierz…")
-        przycisk_plik.setAccessibleName("Wybierz film z dysku")
-        przycisk_plik.clicked.connect(self.wybierz_film)
-
         wiersz_listy = QHBoxLayout()
-        wiersz_listy.addWidget(self.przycisk_z_listy)
+        napis_filmu = QLabel("&Wgrany film:")
+        napis_filmu.setBuddy(self.pole_film)  # skrot Alt+W
+        wiersz_listy.addWidget(napis_filmu)
         wiersz_listy.addWidget(self.pole_film, 1)
-        wiersz_pliku = QHBoxLayout()
-        wiersz_pliku.addWidget(self.przycisk_nowy)
-        wiersz_pliku.addWidget(self.pole_plik, 1)
-        wiersz_pliku.addWidget(przycisk_plik)
 
         # osobny dzwiek: obraz bierzemy z filmu, a dzwiek z pliku MP3
         self.pole_mp3 = QLineEdit()
@@ -110,8 +93,7 @@ class ZakladkaNoweZadanie(QWidget):
 
         uklad_zrodla = QVBoxLayout()
         uklad_zrodla.addLayout(wiersz_listy)
-        uklad_zrodla.addLayout(wiersz_pliku)
-        uklad_zrodla.addWidget(QLabel("Plik wideo MP4 lub MOV, do 30 minut (transmisja na żywo – Etap 6)"))
+        uklad_zrodla.addWidget(QLabel("Nowe filmy (MP4 lub MOV, do 30 minut) wgrywasz w zakładce „Zadania”."))
         uklad_zrodla.addLayout(wiersz_mp3)
         uklad_zrodla.addWidget(QLabel("Z MP3 obraz jest z filmu, a dźwięk z pliku MP3 (przycięty do długości filmu)."))
         grupa_zrodla = QGroupBox("Film")
@@ -214,9 +196,7 @@ class ZakladkaNoweZadanie(QWidget):
             self.pole_film.addItem(f"{film['nazwa']} ({film['status']}, dodano {film['dodano']})")
         if not self.filmy:
             self.pole_film.addItem("brak wgranych filmów")
-            self.przycisk_nowy.setChecked(True)
         self.pole_film.setEnabled(bool(self.filmy))
-        self.przycisk_z_listy.setEnabled(bool(self.filmy))
 
         # reporterzy: pierwsza pozycja = bez reportera
         wybrany = self.pole_reporter.currentText()
@@ -232,12 +212,6 @@ class ZakladkaNoweZadanie(QWidget):
     # czy trwa przetwarzanie (okno glowne pyta przy zamykaniu)
     def trwa_przetwarzanie(self):
         return self.watek is not None and self.watek.isRunning()
-
-    def wybierz_film(self):
-        sciezka, _ = QFileDialog.getOpenFileName(self, "Wybierz film", "", "Filmy (*.mp4 *.mov)")
-        if sciezka:
-            self.pole_plik.setText(sciezka)
-            self.przycisk_nowy.setChecked(True)
 
     def wybierz_mp3(self):
         sciezka, _ = QFileDialog.getOpenFileName(self, "Wybierz dźwięk", "", "Dźwięk MP3 (*.mp3)")
@@ -265,22 +239,16 @@ class ZakladkaNoweZadanie(QWidget):
 
     # Anuluj = czyscimy formularz
     def wyczysc(self):
-        self.pole_plik.clear()
         self.pole_mp3.clear()
         self.pole_reporter.setCurrentIndex(0)
         self.napis_stanu.setText("")
 
     def start(self):
-        # skad bierzemy film
-        film = None
-        sciezka = None
-        if self.przycisk_z_listy.isChecked():
-            film = self.filmy[self.pole_film.currentIndex()]
-        else:
-            sciezka = self.pole_plik.text()
-            if not sciezka:
-                QMessageBox.warning(self, "Brak filmu", "Wybierz film do przetworzenia.")
-                return
+        # film bierzemy tylko z listy wgranych
+        if not self.filmy:
+            QMessageBox.warning(self, "Brak filmu", "Najpierw wgraj film w zakładce „Zadania”.")
+            return
+        film = self.filmy[self.pole_film.currentIndex()]
 
         ustawienia = self.ustawienia()
         bledy = ustawienia.bledy()
@@ -295,7 +263,7 @@ class ZakladkaNoweZadanie(QWidget):
         self.pasek.show()
         self.napis_stanu.setText("Przygotowanie filmu…")
 
-        self.watek = WatekZadania(film, sciezka, ustawienia, self.pole_mp3.text() or None)
+        self.watek = WatekZadania(film, ustawienia, self.pole_mp3.text() or None)
         self.watek.postep.connect(self.pokaz_postep)
         self.watek.blad.connect(self.blad_zadania)
         self.watek.gotowe.connect(self.zadanie_gotowe)

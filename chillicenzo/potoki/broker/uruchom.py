@@ -191,9 +191,12 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
     if info_strumienia is not None:
         szer_raw, wys_raw, fps_raw, czy_ma_dzwiek = info_strumienia
         dlugosc_filmu = czas_rtsp
+        obrot = 0
     else:
         info = ffmpeg.odczytaj_film(zrodlo_info, wymagaj_dlugosci=(rtsp_url is None))
         szer_raw, wys_raw, fps_raw, dlugosc_filmu = info["szerokosc"], info["wysokosc"], info["fps"], info["dlugosc"]
+        # przez RTSP idzie obraz bez znacznika obrotu, wiec obraca go dopiero producent (film z telefonu)
+        obrot = info["obrot"] if rtsp_url is None else 0
         czy_ma_dzwiek = None
     # yuv420p wymaga parzystych wymiarow
     szer = szer_raw // 2 * 2
@@ -356,7 +359,7 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
             if czas_rtsp is not None:
                 producent += ["--dlugosc", f"{czas_rtsp:.3f}"]
         else:
-            producent += ["--film", str(wejscie)]
+            producent += ["--film", str(wejscie), "--obrot", str(obrot)]
             if sciezka_dzwieku is not None:
                 producent += ["--dzwiek", str(sciezka_dzwieku), "--dlugosc", f"{dlugosc:.3f}"]
         procesy.uruchom("producent", producent)

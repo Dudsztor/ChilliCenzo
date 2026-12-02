@@ -123,7 +123,9 @@ def silnik_vulkan(AudioCensorEngine, model_name=None, gpu_id=None):
         beam = max(1, int(os.environ.get("CHILLICENZO_BEAM_CPU") or DOKLADNOSC_WHISPERA_CPU))
         klient = WhisperVulkanClient(serwer, model, beam_size=beam, temperature=0.0, gpu_id=gpu_id)
         # krotka proba rozgrzewa shadery Vulkan i od razu wyklucza zepsute sterowniki
+        start = time.time()
         klient.transcribe_pcm(np.zeros(CZESTOTLIWOSC // 2, np.float32), 0.0)
+        log.info("whisper-server: rozgrzewka %.1f s", time.time() - start)
         return AudioCensorEngine(model_size=nazwa, beam_size=beam, temperature=0.0, transcriber=klient)
     except Exception:
         log.warning("Whisper Vulkan niedostepny, probuje procesora", exc_info=True)
