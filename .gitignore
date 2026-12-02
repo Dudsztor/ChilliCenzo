@@ -33,3 +33,6 @@ podzial_prac.pdf
 
 # programy brokera (budowane z plikow .c przy pierwszym uzyciu)
 chillicenzo/potoki/broker/bin/
+
+# lokalne binarki i modele whisper.cpp Vulkan (pobierane przez skrypty/pobierz_whisper_vulkan.py)
+narzedzia/whisper-vulkan/

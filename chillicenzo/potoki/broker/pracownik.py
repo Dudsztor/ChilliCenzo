@@ -469,6 +469,8 @@ class Mowa:
         if self.plik_wyniku:
             with open(self.plik_wyniku, "w", encoding="utf-8") as plik:
                 json.dump({"przedzialy": przedzialy, "sekundy": self.lacznie_probek / self.glos.CZESTOTLIWOSC}, plik)
+        if hasattr(self.silnik, "close"):
+            self.silnik.close()
         return [], len(przedzialy)
 
     def zamknij(self):
@@ -490,6 +492,8 @@ class Mowa:
         for watek in (self._watek_ai, self._watek_rb_pisz, self._watek_rb_czytaj, self._watek_wyj):
             if watek is not None and watek.is_alive():
                 watek.join(timeout=2.0)
+        if hasattr(self.silnik, "close"):
+            self.silnik.close()
 
 
 ROLE = {"twarze": Twarze, "tekst": Tekst, "mowa": Mowa}

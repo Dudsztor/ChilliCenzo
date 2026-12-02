@@ -78,10 +78,14 @@ class AudioCensorEngine:
         compute_type: str = "int8",
         cpu_threads: int = 8,
         beam_size: int = 1,
+        temperature: float = 0.0,
+        transcriber=None,
     ) -> None:
         self.language = language
         self.overlap_sec = overlap_sec
         self.beam_size = beam_size
+        self.temperature = temperature
+        self._transcriber = transcriber
 
         # Załadowanie Faster-Whisper (lazy przy pierwszym process_chunk)
         self._model_size = model_size
@@ -134,6 +138,15 @@ class AudioCensorEngine:
         self._streams.pop(stream_id, None)
         logger.debug("reset_stream: stream_id='%s'", stream_id)
 
+    def close(self) -> None:
+        """Zwalnia opcjonalny zewnetrzny backend transkrypcji (np. whisper-server Vulkan)."""
+        if self._transcriber is not None:
+            for metoda in ("zamknij", "close"):
+                fn = getattr(self._transcriber, metoda, None)
+                if callable(fn):
+                    fn()
+                    break
+
     # ── Transkrypcja ──────────────────────────────────────────────────────────
 
     def _transcribe_pcm(
@@ -147,25 +160,34 @@ class AudioCensorEngine:
         """
         t0 = time.perf_counter()
 
-        segments, _info = self.whisper.transcribe(
-            pcm,
-            language=self.language,
-            beam_size=self.beam_size,
-            word_timestamps=True,
-            vad_filter=True,          # pomija ciszę → szybciej
-            vad_parameters={"min_silence_duration_ms": 300},
-        )
+        if self._transcriber is not None:
+            if callable(self._transcriber):
+                words = self._transcriber(pcm, chunk_offset_sec)
+            else:
+                words = self._transcriber.transcribe_pcm(
+                    pcm, chunk_offset_sec=chunk_offset_sec, word_token_cls=WordToken
+                )
+        else:
+            segments, _info = self.whisper.transcribe(
+                pcm,
+                language=self.language,
+                beam_size=self.beam_size,
+                temperature=self.temperature,
+                word_timestamps=True,
+                vad_filter=True,          # pomija ciszę → szybciej
+                vad_parameters={"min_silence_duration_ms": 300},
+            )
 
-        words: list[WordToken] = []
-        for seg in segments:
-            if seg.words is None:
-                continue
-            for w in seg.words:
-                words.append(WordToken(
-                    word=w.word,
-                    start=round(w.start + chunk_offset_sec, 4),
-                    end=round(w.end + chunk_offset_sec, 4),
-                ))
+            words = []
+            for seg in segments:
+                if seg.words is None:
+                    continue
+                for w in seg.words:
+                    words.append(WordToken(
+                        word=w.word,
+                        start=round(w.start + chunk_offset_sec, 4),
+                        end=round(w.end + chunk_offset_sec, 4),
+                    ))
 
         elapsed = time.perf_counter() - t0
         audio_dur = len(pcm) / SAMPLE_RATE

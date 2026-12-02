@@ -23,6 +23,8 @@ MODEL_SPACY = "pl_core_news_lg"
 DOKLADNOSC_WHISPERA = 5
 DOKLADNOSC_WHISPERA_CPU = int(os.environ.get("CHILLICENZO_BEAM_CPU") or "1")
 MODEL_WHISPERA = os.environ.get("CHILLICENZO_MODEL_WHISPER") or "small"
+# auto = CUDA -> Vulkan (whisper.cpp) -> CPU; mozna wymusic: cuda | vulkan | cpu
+BACKEND_AUDIO = os.environ.get("CHILLICENZO_BACKEND_AUDIO", "auto").strip().lower()
 # ile watkow procesora dostaje Whisper (domyslnie polowa watkow CPU w przedziale 4..8; nadpisanie: CHILLICENZO_WATKI_AUDIO)
 WATKI_WHISPERA = int(os.environ.get("CHILLICENZO_WATKI_AUDIO") or str(max(4, min(8, (os.cpu_count() or 8) // 2))))
 
@@ -99,38 +101,94 @@ def silnik_na_karcie(AudioCensorEngine):
         return None
 
 
+def silnik_vulkan(AudioCensorEngine, model_name=None, gpu_id=None):
+    """Whisper przez whisper.cpp + Vulkan (AMD / Intel / NVIDIA bez CUDA), zwraca silnik albo None."""
+    from chillicenzo.potoki.audio.whisper_vulkan import (
+        WhisperVulkanClient,
+        znajdz_model_ggml,
+        znajdz_serwer_vulkan,
+    )
+
+    serwer = znajdz_serwer_vulkan()
+    if serwer is None:
+        return None
+    nazwa = model_name or os.environ.get("CHILLICENZO_MODEL_WHISPER") or MODEL_WHISPERA
+    model = znajdz_model_ggml(nazwa)
+    if model is None:
+        log.info("Znaleziono whisper-server.exe, ale brak pliku ggml-%s.bin — pomijam Vulkan", nazwa)
+        return None
+
+    klient = None
+    try:
+        beam = max(1, int(os.environ.get("CHILLICENZO_BEAM_CPU") or DOKLADNOSC_WHISPERA_CPU))
+        klient = WhisperVulkanClient(serwer, model, beam_size=beam, temperature=0.0, gpu_id=gpu_id)
+        # krotka proba rozgrzewa shadery Vulkan i od razu wyklucza zepsute sterowniki
+        klient.transcribe_pcm(np.zeros(CZESTOTLIWOSC // 2, np.float32), 0.0)
+        return AudioCensorEngine(model_size=nazwa, beam_size=beam, temperature=0.0, transcriber=klient)
+    except Exception:
+        log.warning("Whisper Vulkan niedostepny, probuje procesora", exc_info=True)
+        if klient is not None:
+            klient.zamknij()
+        return None
+
+
 # wczytanie modelu (Whisper pobiera sie sam przy pierwszym uzyciu)
 def zrob_silnik_audio(watki=None):
     try:
-        import faster_whisper  # noqa: F401 tylko sprawdzamy, czy jest
         import spacy
         from chillicenzo.potoki.audio.audio_censor_engine import AudioCensorEngine
     except ImportError:
-        raise BrakModeluMowy("Brak biblioteki faster-whisper albo spaCy. Zainstaluj je według README (sekcja Instalacja).")
+        raise BrakModeluMowy("Brak biblioteki spaCy albo modułu AudioCensorEngine. Zainstaluj je według README (sekcja Instalacja).")
     # bez modelu spaCy detektor po cichu pomija imiona i nazwiska, wiec lepiej od razu zglosic blad
     if not spacy.util.is_package(MODEL_SPACY):
         raise BrakModeluMowy(f"Brak polskiego modelu spaCy. Uruchom: python -m spacy download {MODEL_SPACY}")
-    # model sam wczytuje Whispera i spaCy dopiero przy pierwszym filmie, wtedy wyglada to jak zawieszenie
-    # wiec wczytujemy je od razu (pierwszy raz Whisper jeszcze sie pobiera, ok. 480 MB)
+
+    backend = os.environ.get("CHILLICENZO_BACKEND_AUDIO", BACKEND_AUDIO).strip().lower()
+    model_name = os.environ.get("CHILLICENZO_MODEL_WHISPER") or MODEL_WHISPERA
     liczba_watkow = pobierz_watki_audio(watki)
     start = time.time()
-    silnik = silnik_na_karcie(AudioCensorEngine)
+
+    silnik = None
+    uzyty_backend = None
+    if backend in ("auto", "cuda"):
+        try:
+            import faster_whisper  # noqa: F401
+        except ImportError:
+            faster_whisper = None
+        if faster_whisper is not None:
+            silnik = silnik_na_karcie(AudioCensorEngine)
+            if silnik is not None:
+                uzyty_backend = "cuda"
+
+    if silnik is None and backend in ("auto", "vulkan"):
+        silnik = silnik_vulkan(AudioCensorEngine, model_name=model_name)
+        if silnik is not None:
+            uzyty_backend = "vulkan"
+
     if silnik is None:
+        try:
+            import faster_whisper  # noqa: F401
+        except ImportError:
+            raise BrakModeluMowy("Brak biblioteki faster-whisper albo whisper-server Vulkan. Zainstaluj je według README (sekcja Instalacja).")
         beam_cpu = max(1, int(os.environ.get("CHILLICENZO_BEAM_CPU") or DOKLADNOSC_WHISPERA_CPU))
-        model_name = os.environ.get("CHILLICENZO_MODEL_WHISPER") or MODEL_WHISPERA
         silnik = AudioCensorEngine(
-            model_size=model_name, beam_size=beam_cpu, cpu_threads=liczba_watkow
+            model_size=model_name, beam_size=beam_cpu, temperature=0.0, cpu_threads=liczba_watkow
         )
         try:
             silnik.whisper
         except RuntimeError as blad:
             raise BrakModeluMowy(str(blad))
         log.info(
-            "Whisper wczytany w %.1f s (procesor, %d watki, beam=%d, model=%s)",
+            "Whisper wczytany w %.1f s (procesor, %d watki, beam=%d, temp=0.0, model=%s)",
             time.time() - start, liczba_watkow, beam_cpu, model_name,
         )
+    elif uzyty_backend == "vulkan":
+        log.info(
+            "Whisper wczytany w %.1f s (karta graficzna Vulkan, dev=%d, model=%s)",
+            time.time() - start, silnik._transcriber.device_id, model_name,
+        )
     else:
-        log.info("Whisper wczytany w %.1f s (karta graficzna)", time.time() - start)
+        log.info("Whisper wczytany w %.1f s (karta graficzna CUDA)", time.time() - start)
     start = time.time()
     silnik._pii.nlp
     log.info("spaCy wczytany w %.1f s", time.time() - start)
