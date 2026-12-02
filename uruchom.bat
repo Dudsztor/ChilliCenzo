@@ -6,9 +6,13 @@ set "PY="
 if exist ".venv\Scripts\python.exe" set "PY=.venv\Scripts\python.exe"
 if not defined PY if exist "venv\Scripts\python.exe" set "PY=venv\Scripts\python.exe"
 if not defined PY if exist "..\venv\Scripts\python.exe" set "PY=..\venv\Scripts\python.exe"
-if defined PY goto :start
+if not defined PY goto :instaluj
 
-echo [ChilliCenzo] Pierwsze uruchomienie - konfiguracja srodowiska i modeli...
+"%PY%" -c "import PySide6, cv2, onnxruntime, faster_whisper, spacy" >nul 2>nul
+if not errorlevel 1 goto :start
+
+:instaluj
+echo [ChilliCenzo] Pierwsze uruchomienie lub niepelne srodowisko - konfiguracja paczek i modeli...
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0instaluj.ps1"
 if errorlevel 1 goto :blad_instalacji
 set "PY=.venv\Scripts\python.exe"
