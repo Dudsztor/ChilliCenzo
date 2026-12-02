@@ -1,4 +1,4 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 
 Set-Location $PSScriptRoot
 
@@ -8,13 +8,28 @@ function Sprawdz-Polecenie($nazwa, $opis) {
     }
 }
 
+function Odswiez-Path {
+    $maszyna = [Environment]::GetEnvironmentVariable("Path", "Machine")
+    $uzytkownik = [Environment]::GetEnvironmentVariable("Path", "User")
+    $env:Path = ($maszyna, $uzytkownik | Where-Object { $_ }) -join ";"
+}
+
 Write-Host "[1/6] Sprawdzanie narzedzi systemowych..."
 Sprawdz-Polecenie "python" "Zainstaluj Python 3.11-3.14 (64-bit) i dodaj do PATH."
+
+if (-not (Get-Command "ffmpeg" -ErrorAction SilentlyContinue) -or -not (Get-Command "ffprobe" -ErrorAction SilentlyContinue)) {
+    if (Get-Command "winget" -ErrorAction SilentlyContinue) {
+        Write-Host "Brak ffmpeg/ffprobe — instalowanie Gyan.FFmpeg przez winget..."
+        winget install --id Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements
+        Odswiez-Path
+    }
+}
+
 Sprawdz-Polecenie "ffmpeg" "Zainstaluj pelna wersje FFmpeg (z librubberband) i dodaj do PATH."
 Sprawdz-Polecenie "ffprobe" "Zainstaluj FFmpeg (ffprobe) i dodaj do PATH."
 
 if (-not (Get-Command "gcc" -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\msys64\ucrt64\bin\gcc.exe")) {
-    Write-Warning "Nie znaleziono gcc (MSYS2 UCRT64). Do kompilacji brokera zainstaluj MSYS2 i: pacman -S mingw-w64-ucrt-x86_64-gcc"
+    Write-Warning "Nie znaleziono gcc (MSYS2 UCRT64). Do kompilacji brokera zainstaluj MSYS2 (np. winget install MSYS2.MSYS2) i: pacman -S mingw-w64-ucrt-x86_64-gcc"
 }
 
 Write-Host "[2/6] Tworzenie srodowiska .venv..."

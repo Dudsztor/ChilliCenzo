@@ -10,15 +10,15 @@ i wycisza wypowiedziane dane osobowe. Aplikacja desktopowa w Pythonie i PySide6.
 
 ## Instalacja
 
-### Szybka instalacja (Windows — 1 komenda)
+### Szybka instalacja i uruchomienie (Windows — 1 krok)
 
-Po zainstalowaniu Pythona (`3.11–3.14`), FFmpeg (pełny build z `librubberband`, np. z https://www.gyan.dev/ffmpeg/builds/) oraz gcc z [MSYS2](https://www.msys2.org/):
+Po zainstalowaniu Pythona (`3.11–3.14`) i gcc z [MSYS2](https://www.msys2.org/):
 
-```powershell
-.\instaluj.ps1
-```
+- **Dwuklik / CMD:** uruchom `uruchom.bat`
+- **Git Bash:** uruchom `./uruchom.sh`
+- **Sama instalacja w PowerShell:** `.\instaluj.ps1`
 
-Skrypt utworzy `.venv`, zainstaluje wszystkie zależności razem z `onnxruntime-directml`, pobierze model `pl_core_news_lg` oraz przygotuje `whisper.cpp` (Vulkan). Aplikacja sprawdza i pobiera binarki Vulkan również automatycznie w tle przy pierwszym uruchomieniu `app.py` (jeśli nie wykryje CUDA).
+Przy pierwszym uruchomieniu skrypt sam utworzy `.venv`, w razie potrzeby doinstaluje `Gyan.FFmpeg` przez `winget`, zainstaluje zależności razem z `onnxruntime-directml`, pobierze model `pl_core_news_lg` oraz przygotuje `whisper.cpp` (Vulkan), po czym otworzy aplikację. Aplikacja sprawdza i pobiera binarki Vulkan również automatycznie w tle przy starcie `app.py` (jeśli nie wykryje CUDA).
 
 ### Instalacja ręczna
 
