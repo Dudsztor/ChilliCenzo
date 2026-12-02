@@ -179,7 +179,9 @@ def test_prawdziwy_whisper_vulkan_smoke():
     klient = whisper_vulkan.WhisperVulkanClient(serwer, model, language="pl", beam_size=1)
     try:
         assert klient.device_id >= 0
-        slowa = klient.transcribe_pcm(np.zeros(16000, np.float32), chunk_offset_sec=0.0, word_token_cls=WordToken)
-        assert isinstance(slowa, list)
+        # 10 kolejnych zapytan weryfikuje, ze bufor stderr serwera nigdy sie nie zapycha
+        for i in range(10):
+            slowa = klient.transcribe_pcm(np.zeros(16000, np.float32), chunk_offset_sec=float(i), word_token_cls=WordToken)
+            assert isinstance(slowa, list)
     finally:
         klient.zamknij()

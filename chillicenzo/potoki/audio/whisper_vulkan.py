@@ -1,6 +1,7 @@
 """Klient lokalnego serwera whisper.cpp (Vulkan) do transkrypcji audio na GPU (AMD / Intel / NVIDIA)."""
 
 import atexit
+from collections import deque
 import http.client
 import io
 import json
@@ -11,6 +12,7 @@ import re
 import shutil
 import socket
 import subprocess
+import threading
 import time
 import wave
 
@@ -159,6 +161,7 @@ class WhisperVulkanClient:
         self.sample_rate = int(sample_rate)
         self.port = _wolny_port()
         self._proces: subprocess.Popen | None = None
+        self._ostatnie_bledy: deque[str] = deque(maxlen=40)
         self._zamkniety = False
 
         bez_okna = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -189,6 +192,13 @@ class WhisperVulkanClient:
             stderr=subprocess.PIPE,
             creationflags=bez_okna,
         )
+        # stale oprozniamy stderr, inaczej po kilku zapytaniach zapcha sie bufor 4 KB na Windows
+        threading.Thread(
+            target=self._odprowadz_stderr,
+            args=(self._proces.stderr,),
+            name="whisper-vulkan-stderr",
+            daemon=True,
+        ).start()
         atexit.register(self.zamknij)
 
         try:
@@ -197,12 +207,28 @@ class WhisperVulkanClient:
             self.zamknij()
             raise
 
+    def _odprowadz_stderr(self, potok) -> None:
+        if potok is None:
+            return
+        try:
+            for linia in iter(potok.readline, b""):
+                tekst = linia.decode("utf-8", errors="replace").rstrip()
+                if tekst:
+                    self._ostatnie_bledy.append(tekst)
+        except OSError:
+            pass
+        finally:
+            try:
+                potok.close()
+            except OSError:
+                pass
+
     def _czekaj_na_gotowosc(self, limit_s: float = 30.0) -> None:
         koniec = time.monotonic() + limit_s
         while time.monotonic() < koniec:
             if self._proces is not None and self._proces.poll() is not None:
-                err = self._proces.stderr.read().decode("utf-8", errors="replace").strip() if self._proces.stderr else ""
-                raise RuntimeError(f"whisper-server.exe zakonczyl sie przed startem: {err[-300:]}")
+                err = " | ".join(self._ostatnie_bledy)[-300:]
+                raise RuntimeError(f"whisper-server.exe zakonczyl sie przed startem: {err}")
             try:
                 pol = http.client.HTTPConnection("127.0.0.1", self.port, timeout=1.0)
                 pol.request("GET", "/")
