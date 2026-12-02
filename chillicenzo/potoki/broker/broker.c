@@ -1,0 +1,531 @@
+// broker: rozdziela klatki ze strumienia RTSP miedzy procesy i pilnuje kolejnosci
+//
+// jedna klatka idzie tak:
+//   producent (RTSP) -> pamiec wspolna -> broker wysyla ja NARAZ do procesu twarzy i procesu tekstu
+//   -> jak oba oddadza ramki, cenzor (C) pikselizuje je w pamieci -> wyjscie dopisuje klatke do wyniku
+// kawalki dzwieku ze strumienia ida w tym samym czasie do procesu mowy
+// rozne klatki sa w tym samym czasie w roznych etapach (twarze klatki 10, cenzor 8, wyjscie 7 ...)
+//
+// zasada: klatka trafia do wyjscia dopiero, jak oba wykrywania ja widzialy i (jesli trzeba) zostala zamazana,
+// a do wyjscia ida zawsze po kolei; jak cos sie popsuje, konczymy z bledem zamiast zapisac niezamazana klatke
+//
+// uruchamianie (robi to aplikacja, patrz uruchom.py):
+//   broker.exe --id ID --twarze 1 --tekst 1 --audio 1 --cenzorzy 2 --statystyki plik.json
+// na wyjsciu (stdout) co chwile "POSTEP n" (ile klatek zapisano), na koncu "KONIEC" albo "BLAD opis"
+
+#include "protokol.h"
+
+#include <stdbool.h>
+#include <stdlib.h>
+
+#define MAKS_PROCESOW 32
+// ile czekamy na gotowosc wszystkich procesow (modele wczytuja sie kilkanascie sekund)
+#define LIMIT_STARTU_MS 300000
+// ile moze nie byc zadnej wiadomosci w trakcie pracy, zanim uznamy, ze cos sie zawiesilo
+#define LIMIT_CISZY_MS 120000
+
+#define OP_POLACZENIE 1
+#define OP_ODCZYT 2
+#define OP_ZAPIS 3
+
+// etapy klatki w miejscu
+#define ETAP_NIC 0
+#define ETAP_WYKRYWANIE 1
+#define ETAP_CENZURA 2
+#define ETAP_GOTOWA 3
+#define ETAP_WYJSCIE 4
+
+typedef struct {
+    OVERLAPPED ov;
+    int op;
+    HANDLE rura;
+    uint64_t id_polaczenia;
+    Wiadomosc w;
+} Operacja;
+
+typedef struct {
+    uint64_t id_polaczenia;
+    HANDLE rura;
+    uint32_t rola;
+    bool dokonczyl;
+} Proces;
+
+typedef struct {
+    int etap;
+    uint64_t nr;
+    int czeka_na;          // ile wykryc jeszcze nie oddalo ramek
+    uint32_t flagi;
+    uint32_t ile_ramek;
+    Ramka ramki[MAKS_RAMEK];
+} StanMiejsca;
+
+// statystyki czasu pracy jednej roli
+typedef struct {
+    uint64_t ile;
+    uint64_t suma_us;
+    uint32_t maks_us;
+} Czasy;
+
+static HANDLE g_iocp;
+static uint8_t *g_pamiec;
+static char g_rura[256];
+static Proces g_procesy[MAKS_PROCESOW];
+static int g_ile_procesow = 0;
+static uint64_t g_nastepne_id = 1;
+static StanMiejsca g_miejsca[LICZBA_MIEJSC];
+static Czasy g_czasy[8];
+
+// ustawienia z argumentow: ile procesow kazdej roli czekamy
+static int g_twarze, g_tekst, g_audio, g_cenzorzy;
+static const char *g_plik_statystyk;
+
+static bool g_start = false;
+static bool g_koniec_zrodla = false;
+static bool g_dokoncz_wyslane = false;
+static uint64_t g_liczba_klatek = 0;
+static uint64_t g_kawalki_dzwieku = 0;
+static uint64_t g_kawalki_zrobione = 0;
+static uint64_t g_nastepna_do_wyjscia = 0;
+static uint64_t g_zapisane = 0;
+static uint64_t g_klatki_z_tekstem = 0;
+static uint64_t g_klatki_z_twarzami = 0;
+static uint64_t g_cale_klatki = 0;
+static uint32_t g_twarze_razem = 0;
+static uint64_t g_licznik_cenzora = 0;
+
+// ---------- rura ----------
+
+static void blad(const char *opis) {
+    printf("BLAD %s\n", opis);
+    fflush(stdout);
+    exit(3);
+}
+
+static void wyslij_do(Proces *p, const Wiadomosc *w) {
+    Operacja *op = (Operacja *)calloc(1, sizeof(Operacja));
+    if (!op) blad("brak pamieci");
+    op->op = OP_ZAPIS;
+    op->rura = p->rura;
+    op->id_polaczenia = p->id_polaczenia;
+    op->w = *w;
+    BOOL ok = WriteFile(p->rura, &op->w, sizeof(Wiadomosc), NULL, &op->ov);
+    if (!ok && GetLastError() != ERROR_IO_PENDING) {
+        free(op);
+        blad("nie udalo sie wyslac wiadomosci do procesu");
+    }
+}
+
+static bool czytaj_z(HANDLE rura, uint64_t id) {
+    Operacja *op = (Operacja *)calloc(1, sizeof(Operacja));
+    if (!op) return false;
+    op->op = OP_ODCZYT;
+    op->rura = rura;
+    op->id_polaczenia = id;
+    BOOL ok = ReadFile(rura, &op->w, sizeof(Wiadomosc), NULL, &op->ov);
+    if (!ok && GetLastError() != ERROR_IO_PENDING) {
+        free(op);
+        return false;
+    }
+    return true;
+}
+
+// nowa instancja rury czekajaca na nastepny proces
+static void czekaj_na_proces(void) {
+    HANDLE rura = CreateNamedPipeA(g_rura, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                                   PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                                   PIPE_UNLIMITED_INSTANCES, 1 << 20, 1 << 20, 0, NULL);
+    if (rura == INVALID_HANDLE_VALUE) blad("nie udalo sie utworzyc rury");
+    if (!CreateIoCompletionPort(rura, g_iocp, 0, 0)) blad("nie udalo sie podpiac rury");
+    Operacja *op = (Operacja *)calloc(1, sizeof(Operacja));
+    op->op = OP_POLACZENIE;
+    op->rura = rura;
+    if (!ConnectNamedPipe(rura, &op->ov)) {
+        DWORD kod = GetLastError();
+        if (kod == ERROR_PIPE_CONNECTED) {
+            PostQueuedCompletionStatus(g_iocp, 0, 0, &op->ov);
+        } else if (kod != ERROR_IO_PENDING) {
+            blad("nie udalo sie czekac na proces");
+        }
+    }
+}
+
+// ---------- procesy ----------
+
+static Proces *znajdz_polaczenie(uint64_t id) {
+    for (int i = 0; i < g_ile_procesow; ++i) {
+        if (g_procesy[i].id_polaczenia == id) return &g_procesy[i];
+    }
+    return NULL;
+}
+
+// n-ty proces danej roli (np. drugi cenzor), NULL jak go nie ma
+static Proces *proces_roli(uint32_t rola, int n) {
+    for (int i = 0; i < g_ile_procesow; ++i) {
+        if (g_procesy[i].rola == rola) {
+            if (n == 0) return &g_procesy[i];
+            n--;
+        }
+    }
+    return NULL;
+}
+
+static int ile_roli(uint32_t rola) {
+    int ile = 0;
+    for (int i = 0; i < g_ile_procesow; ++i) {
+        if (g_procesy[i].rola == rola) ile++;
+    }
+    return ile;
+}
+
+static const char *nazwa_roli(uint32_t rola) {
+    switch (rola) {
+        case ROLA_PRODUCENT: return "producent";
+        case ROLA_AUDIO: return "mowa";
+        case ROLA_TWARZE: return "twarze";
+        case ROLA_TEKST: return "tekst";
+        case ROLA_CENZOR: return "cenzor";
+        case ROLA_WYJSCIE: return "wyjscie";
+    }
+    return "nieznany";
+}
+
+static void wyslij_proste(uint32_t rola, uint32_t rodzaj) {
+    Proces *p = proces_roli(rola, 0);
+    if (!p) return;
+    Wiadomosc w = {0};
+    w.rodzaj = rodzaj;
+    wyslij_do(p, &w);
+}
+
+// czy zglosily sie wszystkie potrzebne procesy
+static bool wszyscy_gotowi(void) {
+    return ile_roli(ROLA_PRODUCENT) == 1 && ile_roli(ROLA_WYJSCIE) == 1 && ile_roli(ROLA_TWARZE) == g_twarze &&
+           ile_roli(ROLA_TEKST) == g_tekst && ile_roli(ROLA_AUDIO) == g_audio && ile_roli(ROLA_CENZOR) == g_cenzorzy;
+}
+
+// ---------- klatki ----------
+
+static void zwolnij_miejsce(uint32_t m) {
+    g_miejsca[m].etap = ETAP_NIC;
+    InterlockedExchange(&naglowek(g_pamiec, m)->stan, MIEJSCE_WOLNE);
+}
+
+// gotowe klatki do wyjscia, zawsze po kolei (nastepna moze czekac na wolniejsza wczesniejsza)
+static void wysylaj_do_wyjscia(void) {
+    bool znaleziona = true;
+    while (znaleziona) {
+        znaleziona = false;
+        for (uint32_t m = 0; m < LICZBA_MIEJSC; ++m) {
+            if (g_miejsca[m].etap == ETAP_GOTOWA && g_miejsca[m].nr == g_nastepna_do_wyjscia) {
+                Wiadomosc w = {0};
+                w.rodzaj = WIAD_ZAPISZ;
+                w.miejsce = m;
+                w.nr = g_miejsca[m].nr;
+                wyslij_do(proces_roli(ROLA_WYJSCIE, 0), &w);
+                g_miejsca[m].etap = ETAP_WYJSCIE;
+                g_nastepna_do_wyjscia++;
+                znaleziona = true;
+            }
+        }
+    }
+}
+
+// oba wykrywania oddaly ramki: do cenzora (cenzorzy po kolei) albo od razu do wyjscia
+static void po_wykryciu(uint32_t m) {
+    StanMiejsca *s = &g_miejsca[m];
+    if (s->ile_ramek == 0 && !(s->flagi & FLAGA_CALA_KLATKA)) {
+        s->etap = ETAP_GOTOWA;
+        wysylaj_do_wyjscia();
+        return;
+    }
+    Wiadomosc w = {0};
+    w.rodzaj = WIAD_CENZURUJ;
+    w.miejsce = m;
+    w.nr = s->nr;
+    w.flagi = s->flagi;
+    w.ile_ramek = s->ile_ramek;
+    memcpy(w.ramki, s->ramki, sizeof(w.ramki));
+    if (s->flagi & FLAGA_CALA_KLATKA) g_cale_klatki++;
+    wyslij_do(proces_roli(ROLA_CENZOR, (int)(g_licznik_cenzora++ % (uint64_t)g_cenzorzy)), &w);
+    s->etap = ETAP_CENZURA;
+}
+
+static void nowa_klatka(const Wiadomosc *w) {
+    uint32_t m = w->miejsce;
+    if (m >= LICZBA_MIEJSC) blad("zly numer miejsca");
+
+    // kawalek dzwieku: tylko do procesu mowy
+    if (w->flagi & FLAGA_DZWIEK) {
+        Proces *mowa = proces_roli(ROLA_AUDIO, 0);
+        if (!mowa) {
+            zwolnij_miejsce(m);
+            g_kawalki_zrobione++;
+            return;
+        }
+        Wiadomosc out = {0};
+        out.rodzaj = WIAD_PRZETWORZ;
+        out.miejsce = m;
+        out.nr = w->nr;
+        out.flagi = FLAGA_DZWIEK;
+        wyslij_do(mowa, &out);
+        return;
+    }
+
+    // klatka obrazu: naraz do twarzy i tekstu
+    StanMiejsca *s = &g_miejsca[m];
+    memset(s, 0, sizeof(*s));
+    s->etap = ETAP_WYKRYWANIE;
+    s->nr = w->nr;
+    s->czeka_na = g_twarze + g_tekst;
+    if (s->czeka_na == 0) {
+        po_wykryciu(m);
+        return;
+    }
+    Wiadomosc out = {0};
+    out.rodzaj = WIAD_PRZETWORZ;
+    out.miejsce = m;
+    out.nr = w->nr;
+    if (g_twarze) wyslij_do(proces_roli(ROLA_TWARZE, 0), &out);
+    if (g_tekst) wyslij_do(proces_roli(ROLA_TEKST, 0), &out);
+}
+
+static void wynik_wykrycia(Proces *p, const Wiadomosc *w) {
+    uint32_t m = w->miejsce;
+    if (m >= LICZBA_MIEJSC || g_miejsca[m].etap != ETAP_WYKRYWANIE || g_miejsca[m].nr != w->nr) {
+        blad("wynik dla klatki, ktora nie czeka na wykrywanie");
+    }
+    StanMiejsca *s = &g_miejsca[m];
+    if (w->ile_ramek > 0) {
+        if (p->rola == ROLA_TEKST) g_klatki_z_tekstem++;
+        if (p->rola == ROLA_TWARZE) g_klatki_z_twarzami++;
+    }
+    s->flagi |= (w->flagi & FLAGA_CALA_KLATKA);
+    for (uint32_t i = 0; i < w->ile_ramek && i < MAKS_RAMEK; ++i) {
+        if (s->ile_ramek >= MAKS_RAMEK) {
+            // ramek jest wiecej niz miejsca w wiadomosci: zamazujemy cala klatke
+            s->flagi |= FLAGA_CALA_KLATKA;
+            break;
+        }
+        s->ramki[s->ile_ramek++] = w->ramki[i];
+    }
+    s->czeka_na--;
+    if (s->czeka_na == 0) po_wykryciu(m);
+}
+
+static void zapisz_statystyki(double sekundy) {
+    if (!g_plik_statystyk) return;
+    FILE *f = fopen(g_plik_statystyk, "w");
+    if (!f) return;
+    fprintf(f, "{\n  \"klatki\": %llu,\n  \"klatki_z_tekstem\": %llu,\n  \"klatki_z_twarzami\": %llu,\n"
+               "  \"cale_klatki\": %llu,\n  \"twarze\": %u,\n  \"czas_s\": %.2f,\n  \"czasy_ms\": {",
+            (unsigned long long)g_zapisane, (unsigned long long)g_klatki_z_tekstem,
+            (unsigned long long)g_klatki_z_twarzami, (unsigned long long)g_cale_klatki, g_twarze_razem, sekundy);
+    bool pierwszy = true;
+    for (uint32_t r = ROLA_PRODUCENT; r <= ROLA_WYJSCIE; ++r) {
+        Czasy *c = &g_czasy[r];
+        if (c->ile == 0) continue;
+        fprintf(f, "%s\n    \"%s\": {\"srednio\": %.2f, \"maks\": %.2f, \"ile\": %llu}", pierwszy ? "" : ",",
+                nazwa_roli(r), (double)c->suma_us / (double)c->ile / 1000.0, c->maks_us / 1000.0,
+                (unsigned long long)c->ile);
+        pierwszy = false;
+    }
+    fprintf(f, "\n  }\n}\n");
+    fclose(f);
+}
+
+static void dolicz_czas(uint32_t rola, uint32_t czas_us) {
+    if (rola > ROLA_WYJSCIE) return;
+    g_czasy[rola].ile++;
+    g_czasy[rola].suma_us += czas_us;
+    if (czas_us > g_czasy[rola].maks_us) g_czasy[rola].maks_us = czas_us;
+}
+
+// czy wszystko juz zapisane i oddane
+static bool wszystko_dokonczone(void) {
+    for (int i = 0; i < g_ile_procesow; ++i) {
+        uint32_t r = g_procesy[i].rola;
+        if (r == ROLA_TWARZE || r == ROLA_TEKST || r == ROLA_AUDIO || r == ROLA_WYJSCIE) {
+            if (!g_procesy[i].dokonczyl) return false;
+        }
+    }
+    return true;
+}
+
+static void obsluz(Proces *p, const Wiadomosc *w) {
+    switch (w->rodzaj) {
+        case WIAD_REJESTRACJA:
+            p->rola = w->rola;
+            printf("PROCES %s gotowy\n", nazwa_roli(p->rola));
+            fflush(stdout);
+            break;
+        case WIAD_KLATKA:
+            dolicz_czas(ROLA_PRODUCENT, w->czas_us);
+            nowa_klatka(w);
+            break;
+        case WIAD_WYNIK:
+            dolicz_czas(p->rola, w->czas_us);
+            wynik_wykrycia(p, w);
+            break;
+        case WIAD_ZROBIONE:
+            dolicz_czas(p->rola, w->czas_us);
+            if (w->miejsce >= LICZBA_MIEJSC) blad("zly numer miejsca");
+            if (p->rola == ROLA_CENZOR) {
+                g_miejsca[w->miejsce].etap = ETAP_GOTOWA;
+                wysylaj_do_wyjscia();
+            } else if (p->rola == ROLA_WYJSCIE) {
+                zwolnij_miejsce(w->miejsce);
+                g_zapisane++;
+            } else if (p->rola == ROLA_AUDIO) {
+                zwolnij_miejsce(w->miejsce);
+                g_kawalki_zrobione++;
+            }
+            break;
+        case WIAD_KONIEC_ZRODLA:
+            g_koniec_zrodla = true;
+            g_liczba_klatek = w->dodatkowe1;
+            g_kawalki_dzwieku = w->dodatkowe2;
+            printf("ZRODLO koniec, klatki %llu, kawalki dzwieku %llu\n", (unsigned long long)g_liczba_klatek,
+                   (unsigned long long)g_kawalki_dzwieku);
+            fflush(stdout);
+            // wykrywanie tekstu trzyma kilka ostatnich klatek, az zobaczy nastepne, wiec prosimy o reszte
+            wyslij_proste(ROLA_TWARZE, WIAD_DOKONCZ);
+            wyslij_proste(ROLA_TEKST, WIAD_DOKONCZ);
+            break;
+        case WIAD_DOKONCZONE:
+            p->dokonczyl = true;
+            if (p->rola == ROLA_TWARZE) g_twarze_razem = w->dodatkowe1;
+            break;
+        case WIAD_BLAD:
+            printf("BLAD proces %s zglosil blad\n", nazwa_roli(p->rola));
+            fflush(stdout);
+            exit(3);
+        default:
+            blad("nieznana wiadomosc");
+    }
+}
+
+int main(int argc, char **argv) {
+    const char *id = argument(argc, argv, "--id", "test");
+    g_twarze = atoi(argument(argc, argv, "--twarze", "1")) ? 1 : 0;
+    g_tekst = atoi(argument(argc, argv, "--tekst", "1")) ? 1 : 0;
+    g_audio = atoi(argument(argc, argv, "--audio", "1")) ? 1 : 0;
+    g_cenzorzy = atoi(argument(argc, argv, "--cenzorzy", "2"));
+    if (g_cenzorzy < 1) g_cenzorzy = 1;
+    g_plik_statystyk = argument(argc, argv, "--statystyki", NULL);
+
+    char nazwa[256];
+    nazwa_pamieci(nazwa, sizeof(nazwa), id);
+    nazwa_rury(g_rura, sizeof(g_rura), id);
+
+    // pamiec wspolna (system daje ja wyzerowana, wiec nie trzeba jej czyscic)
+    uint64_t rozmiar = ROZMIAR_PAMIECI;
+    HANDLE mapa = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, (DWORD)(rozmiar >> 32),
+                                     (DWORD)(rozmiar & 0xFFFFFFFFu), nazwa);
+    if (!mapa) blad("nie udalo sie utworzyc pamieci wspolnej");
+    g_pamiec = (uint8_t *)MapViewOfFile(mapa, FILE_MAP_ALL_ACCESS, 0, 0, ROZMIAR_PAMIECI);
+    if (!g_pamiec) blad("nie udalo sie otworzyc pamieci wspolnej");
+
+    g_iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+    if (!g_iocp) blad("nie udalo sie utworzyc kolejki zdarzen");
+    int ile_czekamy = 2 + g_twarze + g_tekst + g_audio + g_cenzorzy;
+    for (int i = 0; i < ile_czekamy + 2; ++i) czekaj_na_proces();
+
+    printf("BROKER gotowy, czekam na %d procesow\n", ile_czekamy);
+    fflush(stdout);
+
+    ULONGLONG start_ms = GetTickCount64();
+    ULONGLONG ostatnia_wiadomosc = start_ms;
+    ULONGLONG ostatni_postep = start_ms;
+    ULONGLONG start_strumienia = 0;
+    uint64_t pokazany_postep = (uint64_t)-1;
+
+    while (1) {
+        DWORD bajty = 0;
+        ULONG_PTR klucz = 0;
+        LPOVERLAPPED ov = NULL;
+        BOOL ok = GetQueuedCompletionStatus(g_iocp, &bajty, &klucz, &ov, 100);
+        ULONGLONG teraz = GetTickCount64();
+
+        if (ov != NULL) {
+            Operacja *op = (Operacja *)ov;
+            if (op->op == OP_POLACZENIE) {
+                if (ok && g_ile_procesow < MAKS_PROCESOW) {
+                    Proces *p = &g_procesy[g_ile_procesow++];
+                    memset(p, 0, sizeof(*p));
+                    p->id_polaczenia = g_nastepne_id++;
+                    p->rura = op->rura;
+                    if (!czytaj_z(p->rura, p->id_polaczenia)) blad("nie udalo sie czytac z procesu");
+                } else {
+                    CloseHandle(op->rura);
+                }
+                czekaj_na_proces();
+            } else if (op->op == OP_ODCZYT) {
+                Proces *p = znajdz_polaczenie(op->id_polaczenia);
+                if (p) {
+                    if (!ok || bajty != sizeof(Wiadomosc)) {
+                        char opis[128];
+                        snprintf(opis, sizeof(opis), "proces %s zakonczyl sie przed koncem pracy", nazwa_roli(p->rola));
+                        blad(opis);
+                    }
+                    ostatnia_wiadomosc = teraz;
+                    obsluz(p, &op->w);
+                    if (!czytaj_z(p->rura, p->id_polaczenia)) blad("nie udalo sie czytac z procesu");
+                }
+            } else if (op->op == OP_ZAPIS) {
+                if (!ok) blad("proces nie odebral wiadomosci");
+            }
+            free(op);
+        }
+
+        // start strumienia, jak wszystkie procesy (z modelami) sa gotowe
+        if (!g_start && wszyscy_gotowi()) {
+            g_start = true;
+            start_strumienia = teraz;
+            ostatnia_wiadomosc = teraz;
+            printf("START po %.1f s\n", (teraz - start_ms) / 1000.0);
+            fflush(stdout);
+            wyslij_proste(ROLA_PRODUCENT, WIAD_START);
+        }
+        if (!g_start && teraz - start_ms > LIMIT_STARTU_MS) blad("procesy nie wystartowaly na czas");
+        // po zapisaniu wszystkich klatek czekamy juz tylko na Whispera, ktory liczy cale nagranie naraz
+        // (dlugi film na procesorze to kilka minut bez wiadomosci), wiec wtedy limitu nie ma
+        if (g_start && !g_dokoncz_wyslane && teraz - ostatnia_wiadomosc > LIMIT_CISZY_MS) {
+            blad("przetwarzanie stoi (brak wiadomosci)");
+        }
+
+        if (teraz - ostatni_postep >= 500 && g_zapisane != pokazany_postep) {
+            ostatni_postep = teraz;
+            pokazany_postep = g_zapisane;
+            printf("POSTEP %llu\n", (unsigned long long)g_zapisane);
+            fflush(stdout);
+        }
+
+        // wszystkie klatki zapisane i dzwiek oddany: wyjscie i mowa koncza swoja prace
+        if (g_koniec_zrodla && !g_dokoncz_wyslane && g_zapisane == g_liczba_klatek &&
+            g_kawalki_zrobione == g_kawalki_dzwieku) {
+            g_dokoncz_wyslane = true;
+            wyslij_proste(ROLA_WYJSCIE, WIAD_DOKONCZ);
+            wyslij_proste(ROLA_AUDIO, WIAD_DOKONCZ);
+        }
+        if (g_dokoncz_wyslane && wszystko_dokonczone()) break;
+    }
+
+    double sekundy = (GetTickCount64() - start_strumienia) / 1000.0;
+    zapisz_statystyki(sekundy);
+    Wiadomosc zamknij = {0};
+    zamknij.rodzaj = WIAD_ZAMKNIJ;
+    for (int i = 0; i < g_ile_procesow; ++i) wyslij_do(&g_procesy[i], &zamknij);
+    // chwila na wyslanie ZAMKNIJ (zapisy sa asynchroniczne)
+    ULONGLONG koniec = GetTickCount64() + 500;
+    while (GetTickCount64() < koniec) {
+        DWORD bajty = 0;
+        ULONG_PTR klucz = 0;
+        LPOVERLAPPED ov = NULL;
+        GetQueuedCompletionStatus(g_iocp, &bajty, &klucz, &ov, 50);
+        if (ov) free(ov);
+    }
+    printf("POSTEP %llu\nKONIEC %llu klatek w %.1f s\n", (unsigned long long)g_zapisane,
+           (unsigned long long)g_zapisane, sekundy);
+    fflush(stdout);
+    return 0;
+}

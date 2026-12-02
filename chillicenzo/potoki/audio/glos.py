@@ -137,7 +137,11 @@ def ile_slow_w_przedziale(slowa, przedzial):
 # zwraca liste slownikow {entity_type, text, start_sec, end_sec, censor, slowa} (pusta jak nie ma dzwieku)
 # slowa = ile slow zostalo wyciszonych w tym przedziale
 def znajdz_dane_osobowe(silnik, sciezka_filmu):
-    probki = czytaj_dzwiek(sciezka_filmu, CZESTOTLIWOSC)
+    return znajdz_w_probkach(silnik, czytaj_dzwiek(sciezka_filmu, CZESTOTLIWOSC))
+
+
+# to samo, ale na gotowych probkach (float32, 16 kHz mono), np. zebranych ze strumienia RTSP przez brokera
+def znajdz_w_probkach(silnik, probki):
     if probki is None or len(probki) == 0:
         return []
     log.info("Rozpoznawanie mowy: %.0f s dzwieku...", len(probki) / CZESTOTLIWOSC)

@@ -12,7 +12,7 @@ from chillicenzo.dane import magazyn, reporterzy
 from chillicenzo.logi import ustaw_logi
 from chillicenzo.gui.okno_glowne import OknoGlowne
 from chillicenzo.gui.okno_logowania import OknoLogowania
-from chillicenzo.uslugi import zadania
+from chillicenzo.potoki.broker.uruchom import zbuduj_programy
 
 # logi do pliku logi/chillicenzo.log
 ustaw_logi()
@@ -39,9 +39,17 @@ logowanie = OknoLogowania(uwierzytelnianie)
 if logowanie.exec() != QDialog.Accepted:
     sys.exit(0)
 
-# modele (twarze, tekst, mowa) wczytuja sie kilkanascie sekund, wiec robimy to w tle od razu po zalogowaniu
-# daemon = nie blokuje zamkniecia programu
-threading.Thread(target=zadania.wczytaj_modele, name="wczytywanie-modeli", daemon=True).start()
+# modele wczytuja juz procesy brokera przy kazdym zadaniu, tu tylko budujemy programy brokera (C) w tle,
+# zeby pierwsze zadanie nie czekalo na kompilacje; daemon = nie blokuje zamkniecia programu
+def zbuduj_programy_w_tle():
+    try:
+        zbuduj_programy()
+    except Exception:
+        # blad zobaczymy tez przy zadaniu, tu tylko w logach
+        logging.getLogger("chillicenzo").exception("Nie udalo sie zbudowac programow brokera")
+
+
+threading.Thread(target=zbuduj_programy_w_tle, name="budowanie-brokera", daemon=True).start()
 
 okno = OknoGlowne(logowanie.uzytkownik)
 okno.show()

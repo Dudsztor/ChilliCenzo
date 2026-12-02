@@ -2,108 +2,18 @@
 # OCZEKUJE -> PRZETWARZANIE -> DO_AKCEPTACJI (diagram sekwencji w DIW, kroki 2-18)
 
 import logging
-import threading
 import time
 import uuid
 from dataclasses import asdict
 from pathlib import Path
 
-import numpy as np
-
 from chillicenzo.dane import magazyn
 from chillicenzo.kontrakty import (
     STATUS_DO_AKCEPTACJI, STATUS_OCZEKUJE, STATUS_ODRZUCONY, STATUS_PRZETWARZANIE, STATUS_ZAAKCEPTOWANY,
 )
-from chillicenzo.potoki.audio import glos
-from chillicenzo.potoki.wideo import tekst, twarze
-from chillicenzo.potoki.wideo.przebieg import przetworz_film
+from chillicenzo.potoki.broker.uruchom import przetworz_film
 
 log = logging.getLogger(__name__)
-
-# modele wczytujemy tylko raz, bo trwa to kilka sekund
-# blokada, zeby wczytywanie w tle po zalogowaniu i zadanie nie wczytywaly tego samego modelu dwa razy
-blokada_modeli = threading.Lock()
-silnik = None
-detektor_tekstu = None
-silnik_audio = None
-
-
-# zwraca model twarzy, w testach podmieniamy na atrape
-def wez_silnik():
-    global silnik
-    with blokada_modeli:
-        if silnik is None:
-            log.info("Wczytywanie: model twarzy...")
-            start = time.time()
-            silnik = twarze.zrob_silnik()
-            log.info("Wczytano: model twarzy w %.1f s", time.time() - start)
-    return silnik
-
-
-# zwraca detektor tekstu (RapidOCR)
-def wez_detektor_tekstu():
-    global detektor_tekstu
-    with blokada_modeli:
-        if detektor_tekstu is None:
-            log.info("Wczytywanie: detektor tekstu...")
-            start = time.time()
-            detektor_tekstu = tekst.zrob_detektor_tekstu()
-            log.info("Wczytano: detektor tekstu w %.1f s", time.time() - start)
-    return detektor_tekstu
-
-
-# zwraca model mowy (Whisper + dane osobowe)
-def wez_silnik_audio():
-    global silnik_audio
-    with blokada_modeli:
-        if silnik_audio is None:
-            log.info("Wczytywanie: model mowy...")
-            start = time.time()
-            silnik_audio = glos.zrob_silnik_audio()
-            log.info("Wczytano: model mowy w %.1f s", time.time() - start)
-    return silnik_audio
-
-
-# wczytanie wszystkich modeli z gory (w tle zaraz po zalogowaniu), zeby pierwsze zadanie nie czekalo
-# bledy tylko zapisujemy w logach, uzytkownik zobaczy je dopiero przy zadaniu, ktore uzywa danego modelu
-def wczytaj_modele():
-    log.info("Wczytywanie modeli w tle...")
-    start = time.time()
-    for funkcja in [wez_silnik, wez_detektor_tekstu, wez_silnik_audio]:
-        try:
-            funkcja()
-        except Exception:
-            log.exception("Nie udalo sie wczytac modelu z gory")
-    log.info("Modele w tle wczytane w %.1f s", time.time() - start)
-    rozgrzej_modele()
-
-
-# typowe rozmiary filmow, dla ktorych rozgrzewamy modele (poziome 4K, 1080p, 720p, 576p i pionowy z telefonu)
-ROZMIARY_DO_ROZGRZANIA = [(3840, 2160), (1920, 1080), (1280, 720), (1024, 576), (1080, 1920)]
-
-
-# DirectML przy pierwszym uzyciu modelu z nowym rozmiarem obrazu kompiluje go od nowa (ok. 2 s),
-# wiec robimy to w tle po zalogowaniu na pustych klatkach typowych rozmiarow, a nie w trakcie filmu
-def rozgrzej_modele():
-    start = time.time()
-    for szer, wys in ROZMIARY_DO_ROZGRZANIA:
-        pusta = np.zeros((wys, szer, 3), np.uint8)
-        try:
-            if silnik is not None:
-                twarze.ustaw_rozmiar_wykrywania(silnik, szer, wys)
-                silnik.det_model.detect(pusta, max_num=0, metric="default")
-            if detektor_tekstu is not None:
-                detektor_tekstu.znajdz(pusta)
-        except Exception:
-            log.exception("Nie udalo sie rozgrzac modeli dla %dx%d", szer, wys)
-    # rozpoznawanie twarzy (zawsze jedna twarz 112x112)
-    try:
-        if silnik is not None:
-            silnik.rec_model.get_feat([np.zeros((112, 112, 3), np.uint8)])
-    except Exception:
-        log.exception("Nie udalo sie rozgrzac rozpoznawania twarzy")
-    log.info("Modele rozgrzane w %.1f s", time.time() - start)
-
 
 # nowe zadanie: sprawdza i wgrywa film, zapisuje ustawienia (krok 2-7)
 # sciezka_mp3 = osobny dzwiek (obraz z filmu, dzwiek z MP3), None = dzwiek z filmu
@@ -123,7 +33,7 @@ def ustaw_zadanie(film, ustawienia, folder=magazyn.FOLDER_MAGAZYNU, sciezka_mp3=
     return magazyn.zmien_film(film["plik"], folder, ustawienia=asdict(ustawienia))
 
 
-# przetworzenie zadania (krok 8-17), postep = funkcja z procentem
+# przetworzenie zadania (krok 8-17) przez brokera (patrz potoki/broker/uruchom.py), postep = funkcja z procentem
 def przetworz_zadanie(film, ustawienia, postep=None, folder=magazyn.FOLDER_MAGAZYNU):
     folder = Path(folder)
     plik = film["plik"]
@@ -153,29 +63,17 @@ def przetworz_zadanie(film, ustawienia, postep=None, folder=magazyn.FOLDER_MAGAZ
             kopia_dzwieku = magazyn.odszyfruj_kopie(film["dzwiek"], folder)
             kopie.append(kopia_dzwieku)
 
-        model = None
-        wektor = None
+        # zdjecia reportera tez jako jawne kopie, wektor cech liczy z nich proces twarzy
+        zdjecia = []
         if ustawienia.rozmazuj_twarze:
-            model = wez_silnik()
-            czas = time.time()
-            zdjecia = []
             for zdjecie in ustawienia.zdjecia_reportera:
                 kopia, czy_kopia = magazyn.odszyfruj_sciezke(zdjecie, folder)
                 zdjecia.append(kopia)
                 if czy_kopia:
                     kopie.append(kopia)
-            wektor = twarze.wektor_reportera(model, zdjecia)
-            log.info("Wektor reportera policzony w %.1f s", time.time() - czas)
 
-        detektor = None
-        if ustawienia.rozmazuj_tekst:
-            detektor = wez_detektor_tekstu()
-        audio = None
-        if ustawienia.moduluj_glos:
-            audio = wez_silnik_audio()
-
-        statystyki = przetworz_film(kopia_filmu, jawny_wynik, ustawienia, model, wektor, postep,
-                                    detektor, audio, kopia_dzwieku)
+        # cale przetwarzanie robi broker: film jako strumien RTSP, modele w osobnych procesach naraz
+        statystyki = przetworz_film(kopia_filmu, jawny_wynik, ustawienia, zdjecia, postep, kopia_dzwieku)
         magazyn.zaszyfruj_wynik(jawny_wynik, nazwa_wyniku, folder)
     except Exception as blad:
         log.exception("Zadanie %s: blad po %.0f s", plik, time.time() - start)

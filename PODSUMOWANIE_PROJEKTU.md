@@ -58,11 +58,17 @@ chillicenzo/
     magazyn.py                  filmy: lista w JSON, pliki w folderze magazyn/
     reporterzy.py               reporterzy: lista w JSON, zdjęcia w magazyn/reporterzy/
   uslugi/
-    zadania.py                  menedżer zadań: modele, statusy, przetworzenie, decyzja
+    zadania.py                  menedżer zadań: statusy, przetworzenie przez brokera, decyzja
   potoki/
     ffmpeg.py                   ffprobe, dekodowanie, kodowanie, dźwięk
+    broker/
+      broker.c, protokol.h      broker (C): klatki naraz do twarzy i tekstu, kolejność, statystyki
+      producent.c               film -> strumień RTSP -> klatki i dźwięk w pamięci wspólnej
+      cenzor.c, wyjscie.c       pikselizacja ramek, klatki po kolei do kodera ffmpeg
+      pracownik.py, wspolne.py  procesy z modelami (twarze, tekst, mowa) i protokół w Pythonie
+      uruchom.py                uruchomienie całego zadania przez brokera (używa go zadania.py)
     wideo/
-      przebieg.py               całe przetwarzanie jednego filmu (wątki, kolejność, statystyki)
+      przebieg.py               stare przetwarzanie w jednym procesie (konsola i testy)
       face_censor_engine.py     model twarzy zespołu (wykrywanie, tracker, reporter, rozmycie)
       twarze.py                 nakładki na model twarzy (karta, rozmiary, wektor reportera)
       tekst.py                  tekst w kadrze (RapidOCR): wykrywanie, odczyt, bloki, rozmycie
@@ -74,8 +80,8 @@ chillicenzo/
       glos.py                   wczytanie modelu mowy, przedziały do wyciszenia, filtr ffmpeg
   pomiary/                      (puste) miejsce na skrypty skuteczności
 testy/                          testy pytest
-tests/, tests_win/              prototypy zespołu: broker strumieni w C (pamięć współdzielona,
-                                named pipe), producent, RTSP, workery AI; nie są podłączone do aplikacji
+tests/, tests_win/              prototypy zespołu (broker w C, RTSP, workery); aplikacja używa
+                                własnej wersji w chillicenzo/potoki/broker/
 voice/                          wcześniejsza kopia modułu mowy (wersja w chillicenzo/potoki/audio jest nowsza)
 magazyn/, logi/                 dane użytkownika i logi, w .gitignore
 ```
@@ -223,6 +229,8 @@ OCZEKUJE ──Start──> PRZETWARZANIE ──sukces──> DO_AKCEPTACJI ─�
 
 ## 9. Przetwarzanie filmu (`potoki/wideo/przebieg.py`)
 
+> Od 2026-12-02 aplikacja przetwarza filmy przez brokera (`potoki/broker/`, opis w JAK_TO_DZIALA.md, rozdział „Broker”). Ten rozdział opisuje stare przetwarzanie w jednym procesie, które zostało dla konsoli i testów.
+
 ### 9.1 Przegląd
 
 1. `ffprobe` czyta rozmiar, liczbę klatek na sekundę i długość. Filmy powyżej 30 kl/s są przetwarzane i zapisywane w 30 kl/s.
@@ -363,6 +371,7 @@ Folder `chillicenzo/pomiary/` jest pusty. Nie ma jeszcze zbioru testowego ani sk
 | `test_kontrakty.py` | 5 | sprawdzanie ustawień, atrapy |
 | `test_magazyn.py` | 6 | wgrywanie, usuwanie, uszkodzona lista, naprawa po przerwaniu |
 | `test_reporterzy.py` | 8 | dodawanie i usuwanie reporterów |
+| `test_broker.py` | 5 | cały film przez brokera na atrapach: pikselizacja, dźwięk, MP3, skalowanie, błąd modelu |
 | `test_potok_wideo.py` | 37 | tekst (bloki, pamięć, obrót, okno czasowe, model z bajtami), tracker twarzy, reporter, dźwięk, cały przebieg na małych filmach z atrapami |
 
 Testy na filmach tworzą małe filmy ffmpegiem i są pomijane, gdy nie ma FFmpeg.
@@ -372,7 +381,7 @@ Testy na filmach tworzą małe filmy ffmpegiem i są pomijane, gdy nie ma FFmpeg
 - **Prawdziwe logowanie i role:** jest tylko atrapa z kontami `admin` i `archiwum` (dowolne hasło).
 - **Szyfrowanie magazynu i baza SQLite:** pliki leżą jawnie w `magazyn/`.
 - **Retencja, statystyki, ustawienia:** zakładki są „w budowie” (Etap 5).
-- **Transmisja na żywo:** Etap 6. Prototypy brokera w C (`tests/`, `tests_win/`) nie są podłączone.
+- **Transmisja na żywo:** Etap 6. Broker przetwarza już filmy jako strumień RTSP, ale źródłem jest plik (producent sam go nadaje); brak wejścia z kamery i wyjścia na żywo. Whisper liczy dopiero po końcu strumienia.
 - **Głos reportera:** głos jest zmieniany wszystkim, także reporterowi.
 - **Tablice rejestracyjne:** brak osobnego detektora, są łapane tylko jako tekst.
 - **Tekst:**

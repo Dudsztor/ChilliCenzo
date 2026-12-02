@@ -12,6 +12,7 @@ from chillicenzo.kontrakty import STATUS_DO_AKCEPTACJI, STATUS_OCZEKUJE, Ustawie
 from chillicenzo.potoki.audio import glos, reguly
 from chillicenzo.potoki.audio.pii_detector import PIISpan, WordToken
 from chillicenzo.potoki import ffmpeg
+from chillicenzo.potoki.broker import uruchom
 from chillicenzo.potoki.ffmpeg import czytaj_dzwiek, czytaj_klatki, czytaj_klatki_w_tle, odczytaj_film
 from chillicenzo.potoki.wideo import tekst, twarze
 from chillicenzo.potoki.wideo.przebieg import przetworz_film
@@ -76,11 +77,9 @@ def slowa(tekst):
     return wynik
 
 
-# wszystkie atrapy naraz w menedzerze zadan
-def podmien_modele(monkeypatch):
-    monkeypatch.setattr(zadania, "wez_silnik", AtrapaSilnika)
-    monkeypatch.setattr(zadania, "wez_detektor_tekstu", AtrapaTekstu)
-    monkeypatch.setattr(zadania, "wez_silnik_audio", AtrapaAudio)
+# atrapy modeli w procesach brokera (te same co wyzej, patrz pracownik.py)
+def podmien_modele(monkeypatch, tryb="tak"):
+    monkeypatch.setattr(uruchom, "ATRAPY", tryb)
 
 
 # glosnosc fragmentu dzwieku (pierwiastek ze sredniego kwadratu)
@@ -429,7 +428,7 @@ def test_przebieg_bez_twarzy_skalowanie(tmp_path):
 @wymaga_ffmpeg
 @pytest.mark.skipif(not jest_insightface, reason="brak InsightFace")
 def test_prawdziwy_model(tmp_path):
-    silnik = zadania.wez_silnik()
+    silnik = twarze.zrob_silnik()
     wejscie = zrob_film(tmp_path / "wej.mp4")
     ustawienia = UstawieniaZadania(rozmazuj_tekst=False, moduluj_glos=False)
     wynik = przetworz_film(wejscie, tmp_path / "wyj.mp4", ustawienia, silnik,
@@ -454,6 +453,8 @@ def test_zadanie_do_akceptacji(tmp_path, monkeypatch):
     assert film["status"] == STATUS_DO_AKCEPTACJI
     assert film["twarze"] == 1
     assert film["wyciszenia"] == 1
+    assert film["usuniete_slowa"] == 5
+    assert film["klatki"] == 10
     assert (folder / film["wynik"]).exists()
 
     # usuniecie zadania usuwa tez wynik
@@ -461,23 +462,21 @@ def test_zadanie_do_akceptacji(tmp_path, monkeypatch):
     assert not (folder / film["wynik"]).exists()
 
 
-# blad w potoku = zadanie wraca do OCZEKUJE z opisem bledu
+# blad w potoku (model twarzy sie nie wczytal w procesie brokera) = zadanie wraca do OCZEKUJE z opisem bledu
 @wymaga_ffmpeg
 def test_zadanie_z_bledem(tmp_path, monkeypatch):
-    def zepsuty_silnik():
-        raise twarze.BrakDetektora("brak modelu")
-
-    podmien_modele(monkeypatch)
-    monkeypatch.setattr(zadania, "wez_silnik", zepsuty_silnik)
+    podmien_modele(monkeypatch, "blad")
     folder = tmp_path / "magazyn"
     film = zadania.utworz_zadanie(zrob_film(tmp_path / "wej.mp4"), UstawieniaZadania(), folder)
 
-    with pytest.raises(twarze.BrakDetektora):
+    with pytest.raises(uruchom.BladBrokera):
         zadania.przetworz_zadanie(film, UstawieniaZadania(), folder=folder)
 
     film = magazyn.wczytaj_liste(folder)[0]
     assert film["status"] == STATUS_OCZEKUJE
     assert film["blad"] == "brak modelu"
+    # po bledzie nie zostaje zaden jawny plik
+    assert list((folder / magazyn.FOLDER_TYMCZASOWY).iterdir()) == []
 
 
 # liczby zapisane przez Whispera po swojemu tez sa wyciszane

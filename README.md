@@ -24,6 +24,9 @@ pip install --no-deps rapidocr_onnxruntime pyclipper shapely PyYAML six
 python -m spacy download pl_core_news_lg
 ```
 
+Broker (programy w C) kompiluje się sam przy pierwszym zadaniu, potrzebny jest gcc z [MSYS2](https://www.msys2.org/)
+(`pacman -S mingw-w64-ucrt-x86_64-gcc`, w PATH albo w `C:\msys64\ucrt64\bin`).
+
 InsightFace i faster-whisper ciągną ze sobą zwykły `onnxruntime`, który nadpisuje wersję na kartę
 graficzną, więc po instalacji trzeba go podmienić (i powtórzyć to po każdej instalacji tych paczek):
 

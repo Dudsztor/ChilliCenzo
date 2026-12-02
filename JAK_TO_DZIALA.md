@@ -4,13 +4,31 @@ Stan na 2026-12-02. Liczby wzięte z kodu: `chillicenzo/potoki/...`, `chillicenz
 
 ## 0. Zanim przyjdzie film
 
-- **Wczytanie modeli:** po zalogowaniu wątek w tle raz wczytuje trzy modele (`zadania.wczytaj_modele`):
-  - twarze: InsightFace `buffalo_l`,
-  - tekst: RapidOCR PP-OCRv4,
-  - mowa: Whisper i spaCy `pl_core_news_lg`.
-- **Rozgrzewanie:** `rozgrzej_modele` rozgrzewa wykrywanie twarzy i tekstu na pustych klatkach w 5 rozmiarach (4K, 1080p, 720p, 576p, pionowy 1080×1920) oraz rozpoznawanie twarzy. DirectML przy pierwszej klatce nowego rozmiaru kompiluje model od nowa (ok. 2 s), więc robimy to wcześniej, a nie w trakcie filmu.
+- **Modele:** wczytuje je przy każdym zadaniu osobny proces dla każdego modelu (patrz rozdział „Broker”), a nie aplikacja. Każdy proces rozgrzewa swój model w rozmiarze tego filmu, zanim broker puści strumień (DirectML przy pierwszej klatce nowego rozmiaru kompiluje model, ok. 2 s). Po zalogowaniu aplikacja tylko kompiluje w tle programy brokera (C), jeśli ich jeszcze nie ma.
 - **Statusy:** `OCZEKUJE` → `PRZETWARZANIE` → `DO_AKCEPTACJI`. Po błędzie film wraca do `OCZEKUJE` z opisem błędu, a niedokończony wynik jest usuwany.
 - **Magazyn:** filmy, dźwięk MP3, wyniki, zdjęcia reporterów i listy (`filmy.json`, `reporterzy.json`) są zaszyfrowane **AES-256-GCM** (`chillicenzo/dane/szyfrowanie.py`). Klucz leży w `%APPDATA%\ChilliCenzo\klucz_magazynu.bin`. Jawne kopie powstają tylko na czas przetwarzania i oglądania w `magazyn/tymczasowe/` i są usuwane zaraz potem oraz na starcie programu. Oryginały znikają po czasie retencji (5 s – 7 dni, zakładka „Ustawienia i retencja”).
+
+## Broker: przetwarzanie równoległe na strumieniu RTSP (`potoki/broker/`)
+
+Od 2026-12-02 każde zadanie przechodzi przez brokera (`zadania.przetworz_zadanie` → `broker/uruchom.py`). Opisy wątków w rozdziałach 1–2 dotyczą starego przetwarzania w jednym procesie (`wideo/przebieg.py`). Zostało ono już tylko dla uruchamiania z konsoli (`python -m chillicenzo.potoki.wideo`) i testów.
+
+| Proces | Język | Co robi |
+|---|---|---|
+| `producent.exe` | C | uruchamia ffmpeg jako serwer RTSP (`-rtsp_flags listen`) i drugi ffmpeg, który wysyła plik (i ewentualnie MP3) jako strumień RTSP po TCP; klatki ze strumienia (`yuv420p`) i dźwięk (16 kHz mono, kawałki po 1 s) wkłada do pamięci wspólnej |
+| `broker.exe` | C | kolejka zdarzeń (IOCP, named pipe); każdą klatkę wysyła **naraz** do procesu twarzy i procesu tekstu, dźwięk do procesu mowy; pilnuje kolejności klatek |
+| `pracownik.py --rola twarze` | Python | InsightFace: wykrywanie, śledzenie, reporter; odsyła tylko ramki |
+| `pracownik.py --rola tekst` | Python | RapidOCR (`TekstWTle`, co 8. klatka); odsyła ramki z kilkuklatkowym opóźnieniem |
+| `pracownik.py --rola mowa` | Python | zbiera dźwięk ze strumienia, po końcu strumienia Whisper i dane osobowe na całym nagraniu |
+| `cenzor.exe` ×2 | C | pikselizuje ramki w klatce w pamięci wspólnej (średnia w kratce, jak `INTER_AREA`) |
+| `wyjscie.exe` | C | klatki po kolei na stdout → ffmpeg (NVENC albo x264) → plik obrazu |
+
+- **Pamięć wspólna:** 32 miejsca na klatki (do 4K). Przez rurę idą tylko krótkie wiadomości (808 bajtów, np. „klatka 17 w miejscu 5”). Układ jest w `protokol.h` i `wspolne.py`.
+- **Kolejność:** klatka idzie do cenzora dopiero, gdy **oba** wykrywania oddadzą ramki tej klatki, a do wyjścia zawsze po kolei. Za dużo ramek (ponad 64) = cała klatka w dużych kratkach.
+- **Bez gubienia klatek:** jak przetwarzanie nie nadąża, producent czeka na wolne miejsce, a TCP wstrzymuje wysyłanie strumienia.
+- **Błędy:** proces z błędem wysyła `BLAD` (opis w swoim logu, linijka `BLAD: ...`); aplikacja zabija wszystkie procesy, usuwa niedokończony wynik i zadanie wraca do `OCZEKUJE` z tym opisem. Klatka nigdy nie trafia do wyniku przed oboma wykrywaniami.
+- **Dźwięk wyniku:** po obrazie dołączamy dźwięk z oryginału (albo MP3) z filtrem: wyciszenia z procesu mowy i zmiana głosu.
+- **Pomiar (film 4K, 39 s, 985 klatek, RTX 3060):** modele gotowe po 9,7 s, strumień przetworzony w 30,3 s (ok. 32 kl/s), całość 43 s. Średnio na klatkę: twarze 22 ms, tekst 17 ms, cenzor 3,6 ms, wyjście 11 ms (procesy liczą naraz). Twarze i tekst liczą na karcie w osobnych procesach, więc nie potrzebują już wspólnej blokady `BLOKADA_KARTY`.
+- **Kompilacja:** `uruchom.zbuduj_programy` kompiluje pliki `.c` do `potoki/broker/bin/` (gcc z MSYS2, `-static`), gdy programów nie ma albo źródła są nowsze.
 
 ## 1. Odczyt klatek (`potoki/ffmpeg.py`)
 

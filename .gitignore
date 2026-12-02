@@ -30,3 +30,6 @@ dist/
 
 # materialy dla zespolu generowane poza repozytorium
 podzial_prac.pdf
+
+# programy brokera (budowane z plikow .c przy pierwszym uzyciu)
+chillicenzo/potoki/broker/bin/
