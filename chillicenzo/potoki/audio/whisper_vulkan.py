@@ -14,7 +14,9 @@ import socket
 import subprocess
 import threading
 import time
+import urllib.request
 import wave
+import zipfile
 
 import numpy as np
 
@@ -23,6 +25,18 @@ log = logging.getLogger(__name__)
 FOLDER_PROJEKTU = Path(__file__).resolve().parents[3]
 DOMYSLNY_FOLDER_VULKAN = FOLDER_PROJEKTU / "narzedzia" / "whisper-vulkan"
 WZORZEC_URZADZENIA_VULKAN = re.compile(r"ggml_vulkan:\s*(\d+)\s*=\s*([^|]+)\|\s*uma:\s*(\d+)")
+WYMAGANE_PLIKI_WHISPER = {
+    "whisper-server.exe",
+    "whisper.dll",
+    "ggml.dll",
+    "ggml-base.dll",
+    "ggml-cpu-x64.dll",
+    "ggml-cpu-haswell.dll",
+    "ggml-cpu-alderlake.dll",
+    "ggml-cpu-icelake.dll",
+}
+_NAGLOWKI_HTTP = {"User-Agent": "ChilliCenzo"}
+_BLOKADA_POBIERANIA = threading.Lock()
 
 
 def znajdz_serwer_vulkan() -> Path | None:
@@ -302,3 +316,124 @@ class WhisperVulkanClient:
                 proc.stderr.close()
             except OSError:
                 pass
+
+
+def _pobierz_json(url: str):
+    req = urllib.request.Request(url, headers=_NAGLOWKI_HTTP)
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _znajdz_asset_github(repo: str, predykat) -> str:
+    wydania = _pobierz_json(f"https://api.github.com/repos/{repo}/releases?per_page=10")
+    for wydanie in wydania:
+        for asset in wydanie.get("assets", []):
+            if predykat(asset.get("name", "")):
+                return asset["browser_download_url"]
+    raise RuntimeError(f"Nie znaleziono paczki Windows w wydaniach {repo}.")
+
+
+def _pobierz_bajty(url: str, postep=None, opis: str = "") -> bytes:
+    if postep:
+        postep(opis)
+    req = urllib.request.Request(url, headers=_NAGLOWKI_HTTP)
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        return resp.read()
+
+
+def _pobierz_do_pliku(url: str, cel: Path, postep=None, opis: str = "") -> None:
+    if postep:
+        postep(opis)
+    tymczasowy = cel.with_suffix(cel.suffix + ".part")
+    req = urllib.request.Request(url, headers=_NAGLOWKI_HTTP)
+    with urllib.request.urlopen(req, timeout=180) as resp, open(tymczasowy, "wb") as wyj:
+        while True:
+            blok = resp.read(1 << 20)
+            if not blok:
+                break
+            wyj.write(blok)
+    os.replace(tymczasowy, cel)
+
+
+def zapewnij_whisper_vulkan(
+    model_name: str = "small",
+    folder: Path | None = None,
+    postep=None,
+    nadpisz: bool = False,
+) -> tuple[Path, Path]:
+    """Pobiera whisper-server.exe + ggml-vulkan.dll + ggml-<model_name>.bin jesli ich brak.
+
+    Zwraca (sciezka_serwera, sciezka_modelu). Bezpieczne przy wywolaniu z wielu watkow.
+    """
+    with _BLOKADA_POBIERANIA:
+        cel = Path(folder) if folder is not None else DOMYSLNY_FOLDER_VULKAN
+        cel.mkdir(parents=True, exist_ok=True)
+
+        serwer = cel / "whisper-server.exe"
+        vulkan_dll = cel / "ggml-vulkan.dll"
+        model = cel / f"ggml-{model_name}.bin"
+
+        if nadpisz or not serwer.exists() or not (cel / "whisper.dll").exists():
+            url_whisper = _znajdz_asset_github(
+                "ggml-org/whisper.cpp",
+                lambda nazwa: nazwa == "whisper-bin-x64.zip",
+            )
+            dane = _pobierz_bajty(url_whisper, postep, f"Pobieranie whisper-server.exe ({url_whisper})...")
+            with zipfile.ZipFile(io.BytesIO(dane)) as arch:
+                for pozycja in arch.namelist():
+                    if pozycja.endswith("/"):
+                        continue
+                    nazwa = os.path.basename(pozycja)
+                    if nazwa in WYMAGANE_PLIKI_WHISPER:
+                        with open(cel / nazwa, "wb") as wyj:
+                            wyj.write(arch.read(pozycja))
+
+        if nadpisz or not vulkan_dll.exists():
+            url_vulkan = _znajdz_asset_github(
+                "ggml-org/llama.cpp",
+                lambda nazwa: "win-vulkan-x64.zip" in nazwa.lower(),
+            )
+            dane = _pobierz_bajty(url_vulkan, postep, f"Pobieranie ggml-vulkan.dll ({url_vulkan})...")
+            with zipfile.ZipFile(io.BytesIO(dane)) as arch:
+                for pozycja in arch.namelist():
+                    if os.path.basename(pozycja) == "ggml-vulkan.dll":
+                        with open(vulkan_dll, "wb") as wyj:
+                            wyj.write(arch.read(pozycja))
+                        break
+
+        if nadpisz or not model.exists():
+            url_model = f"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{model_name}.bin"
+            _pobierz_do_pliku(url_model, model, postep, f"Pobieranie modelu ggml-{model_name}.bin...")
+
+        if not serwer.exists() or not vulkan_dll.exists() or not model.exists():
+            raise RuntimeError("Nie udalo sie przygotowac kompletu plikow whisper.cpp Vulkan.")
+
+        bez_okna = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        wynik = subprocess.run(
+            [str(serwer), "--help"], capture_output=True, text=True, timeout=15, creationflags=bez_okna
+        )
+        if wynik.returncode != 0 or "ggml_vulkan" not in (wynik.stdout + wynik.stderr):
+            raise RuntimeError("whisper-server.exe nie zaladowal backendu Vulkan.")
+
+        return serwer, model
+
+
+def przygotuj_vulkan_jesli_potrzeba(model_name: str | None = None, postep=None) -> bool:
+    """Przy pierwszym uruchomieniu na Windows bez CUDA pobiera whisper.cpp Vulkan w tle.
+
+    Zwraca True, jesli Vulkan jest gotowy (juz byl albo wlasnie zostal pobrany).
+    """
+    if os.name != "nt":
+        return False
+    backend = os.environ.get("CHILLICENZO_BACKEND_AUDIO", "auto").strip().lower()
+    if backend not in ("auto", "vulkan"):
+        return False
+    nazwa = model_name or os.environ.get("CHILLICENZO_MODEL_WHISPER") or "small"
+    if znajdz_serwer_vulkan() is not None and znajdz_model_ggml(nazwa) is not None:
+        return True
+    if backend == "auto":
+        from chillicenzo.potoki.audio import glos
+        if glos.czy_whisper_na_karcie():
+            return False
+    zapewnij_whisper_vulkan(model_name=nazwa, postep=postep)
+    return True

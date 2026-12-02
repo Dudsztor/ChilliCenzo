@@ -10,6 +10,18 @@ i wycisza wypowiedziane dane osobowe. Aplikacja desktopowa w Pythonie i PySide6.
 
 ## Instalacja
 
+### Szybka instalacja (Windows — 1 komenda)
+
+Po zainstalowaniu Pythona (`3.11–3.14`), FFmpeg (pełny build z `librubberband`, np. z https://www.gyan.dev/ffmpeg/builds/) oraz gcc z [MSYS2](https://www.msys2.org/):
+
+```powershell
+.\instaluj.ps1
+```
+
+Skrypt utworzy `.venv`, zainstaluje wszystkie zależności razem z `onnxruntime-directml`, pobierze model `pl_core_news_lg` oraz przygotuje `whisper.cpp` (Vulkan). Aplikacja sprawdza i pobiera binarki Vulkan również automatycznie w tle przy pierwszym uruchomieniu `app.py` (jeśli nie wykryje CUDA).
+
+### Instalacja ręczna
+
 ```bash
 py -3.11 -m venv .venv
 .venv\Scripts\activate
@@ -38,8 +50,9 @@ pip install onnxruntime-directml
 Sprawdzenie: `python -c "import onnxruntime; print(onnxruntime.get_available_providers())"`
 powinno pokazać `DmlExecutionProvider`.
 
-Na komputerze z kartą NVIDIA rozpoznawanie mowy może liczyć na karcie (kilka razy szybciej,
-np. 39 s mowy w ok. 6 s zamiast 45 s). Potrzebne są biblioteki CUDA (ok. 1 GB):
+Na komputerze z kartą **AMD lub Intel** (albo NVIDIA bez CUDA) mowa działa na GPU przez **Vulkan (`whisper.cpp`)** — pobierany automatycznie przy pierwszym uruchomieniu `app.py` (albo ręcznie przez `python skrypty\pobierz_whisper_vulkan.py --model small` do `narzedzia/whisper-vulkan/`).
+
+Na komputerze z kartą NVIDIA rozpoznawanie mowy może liczyć przez CUDA (najwyższa szybkość na NVIDIA). Potrzebne są biblioteki CUDA (ok. 1 GB):
 
 ```bash
 pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*"

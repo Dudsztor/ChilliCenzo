@@ -12,6 +12,7 @@ from chillicenzo.dane import magazyn, reporterzy
 from chillicenzo.logi import ustaw_logi
 from chillicenzo.gui.okno_glowne import OknoGlowne
 from chillicenzo.gui.okno_logowania import OknoLogowania
+from chillicenzo.potoki.audio.whisper_vulkan import przygotuj_vulkan_jesli_potrzeba
 from chillicenzo.potoki.broker.uruchom import zbuduj_programy
 
 # logi do pliku logi/chillicenzo.log
@@ -39,14 +40,20 @@ logowanie = OknoLogowania(uwierzytelnianie)
 if logowanie.exec() != QDialog.Accepted:
     sys.exit(0)
 
-# modele wczytuja juz procesy brokera przy kazdym zadaniu, tu tylko budujemy programy brokera (C) w tle,
-# zeby pierwsze zadanie nie czekalo na kompilacje; daemon = nie blokuje zamkniecia programu
+# modele wczytuja juz procesy brokera przy kazdym zadaniu, tu tylko budujemy programy brokera (C)
+# i w razie potrzeby pobieramy whisper.cpp Vulkan w tle; daemon = nie blokuje zamkniecia programu
 def zbuduj_programy_w_tle():
+    log = logging.getLogger("chillicenzo")
     try:
         zbuduj_programy()
     except Exception:
         # blad zobaczymy tez przy zadaniu, tu tylko w logach
-        logging.getLogger("chillicenzo").exception("Nie udalo sie zbudowac programow brokera")
+        log.exception("Nie udalo sie zbudowac programow brokera")
+
+    try:
+        przygotuj_vulkan_jesli_potrzeba(postep=lambda msg: log.info("Vulkan setup: %s", msg))
+    except Exception:
+        log.warning("Nie udalo sie przygotowac whisper.cpp Vulkan (uzyje CUDA lub CPU)", exc_info=True)
 
 
 threading.Thread(target=zbuduj_programy_w_tle, name="budowanie-brokera", daemon=True).start()

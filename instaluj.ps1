@@ -1,0 +1,48 @@
+$ErrorActionPreference = "Stop"
+
+Set-Location $PSScriptRoot
+
+function Sprawdz-Polecenie($nazwa, $opis) {
+    if (-not (Get-Command $nazwa -ErrorAction SilentlyContinue)) {
+        throw "Brak programu '$nazwa' w PATH. $opis"
+    }
+}
+
+Write-Host "[1/6] Sprawdzanie narzedzi systemowych..."
+Sprawdz-Polecenie "python" "Zainstaluj Python 3.11-3.14 (64-bit) i dodaj do PATH."
+Sprawdz-Polecenie "ffmpeg" "Zainstaluj pelna wersje FFmpeg (z librubberband) i dodaj do PATH."
+Sprawdz-Polecenie "ffprobe" "Zainstaluj FFmpeg (ffprobe) i dodaj do PATH."
+
+if (-not (Get-Command "gcc" -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\msys64\ucrt64\bin\gcc.exe")) {
+    Write-Warning "Nie znaleziono gcc (MSYS2 UCRT64). Do kompilacji brokera zainstaluj MSYS2 i: pacman -S mingw-w64-ucrt-x86_64-gcc"
+}
+
+Write-Host "[2/6] Tworzenie srodowiska .venv..."
+if (-not (Test-Path ".venv\Scripts\python.exe")) {
+    python -m venv .venv
+}
+
+$py = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
+& $py -m pip install --upgrade pip
+
+Write-Host "[3/6] Instalacja zaleznosci aplikacji i modeli AI..."
+& $py -m pip install -r requirements-dev.txt
+& $py -m pip install opencv-python insightface faster-whisper spacy
+& $py -m pip install --no-deps rapidocr_onnxruntime pyclipper shapely PyYAML six
+& $py -m spacy download pl_core_news_lg
+
+Write-Host "[4/6] Konfiguracja DirectML (akceleracja GPU dla twarzy i OCR)..."
+& $py -m pip uninstall -y onnxruntime onnxruntime-directml | Out-Null
+& $py -m pip install onnxruntime-directml
+& $py -c "import onnxruntime as ort; p = ort.get_available_providers(); print('ONNX Runtime providers:', p); assert 'DmlExecutionProvider' in p"
+
+Write-Host "[5/6] Przygotowanie whisper.cpp Vulkan (jesli brak CUDA)..."
+try {
+    & $py -c "from chillicenzo.potoki.audio.whisper_vulkan import przygotuj_vulkan_jesli_potrzeba; ok = przygotuj_vulkan_jesli_potrzeba(postep=print); print('Vulkan gotowy:', ok)"
+} catch {
+    Write-Warning "Nie udalo sie pobrac whisper.cpp Vulkan teraz ($_). Aplikacja sprobuje ponownie przy pierwszym starcie albo uzyje CPU/CUDA."
+}
+
+Write-Host ""
+Write-Host "[6/6] Gotowe! Uruchom aplikacje poleceniem:"
+Write-Host "  .\.venv\Scripts\python.exe app.py" -ForegroundColor Green

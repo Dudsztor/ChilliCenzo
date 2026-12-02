@@ -185,3 +185,37 @@ def test_prawdziwy_whisper_vulkan_smoke():
             assert isinstance(slowa, list)
     finally:
         klient.zamknij()
+
+
+def test_przygotuj_vulkan_jesli_potrzeba(monkeypatch, tmp_path):
+    pobrane = []
+
+    def atrapa_zapewnij(model_name="small", folder=None, postep=None, nadpisz=False):
+        pobrane.append(model_name)
+        return tmp_path / "whisper-server.exe", tmp_path / f"ggml-{model_name}.bin"
+
+    monkeypatch.setattr(whisper_vulkan, "zapewnij_whisper_vulkan", atrapa_zapewnij)
+
+    # 1. Wymuszone CPU -> nic nie pobiera
+    monkeypatch.setenv("CHILLICENZO_BACKEND_AUDIO", "cpu")
+    assert whisper_vulkan.przygotuj_vulkan_jesli_potrzeba() is False
+    assert pobrane == []
+
+    # 2. Pliki juz obecne -> zwraca True bez pobierania
+    monkeypatch.setenv("CHILLICENZO_BACKEND_AUDIO", "auto")
+    monkeypatch.setattr(whisper_vulkan, "znajdz_serwer_vulkan", lambda: tmp_path / "whisper-server.exe")
+    monkeypatch.setattr(whisper_vulkan, "znajdz_model_ggml", lambda m="small": tmp_path / f"ggml-{m}.bin")
+    assert whisper_vulkan.przygotuj_vulkan_jesli_potrzeba() is True
+    assert pobrane == []
+
+    # 3. Brak plikow, ale CUDA jest dostepna -> pomija pobieranie
+    monkeypatch.setattr(whisper_vulkan, "znajdz_serwer_vulkan", lambda: None)
+    monkeypatch.setattr(whisper_vulkan, "znajdz_model_ggml", lambda m="small": None)
+    monkeypatch.setattr(glos, "czy_whisper_na_karcie", lambda: True)
+    assert whisper_vulkan.przygotuj_vulkan_jesli_potrzeba() is False
+    assert pobrane == []
+
+    # 4. Brak plikow i brak CUDA -> pobiera automatycznie
+    monkeypatch.setattr(glos, "czy_whisper_na_karcie", lambda: False)
+    assert whisper_vulkan.przygotuj_vulkan_jesli_potrzeba() is True
+    assert pobrane == ["small"]
