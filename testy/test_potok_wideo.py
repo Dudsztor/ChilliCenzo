@@ -333,16 +333,37 @@ def test_model_z_bajtami():
     import onnxruntime as ort
     from pathlib import Path
 
-    sciezka = Path(rapidocr.__file__).parent / "models" / "ch_PP-OCRv4_det_infer.onnx"
+    modele = Path(rapidocr.__file__).parent / "models"
+    sciezka_v4 = modele / "ch_PP-OCRv4_det_infer.onnx"
     obraz = np.random.default_rng(0).integers(0, 256, (64, 96, 3), dtype=np.uint8)
     obraz[20:30, 10:80] = 0  # cos w rodzaju linijki
+    if sciezka_v4.exists():
+        sciezka = sciezka_v4
+        wejscie = cv2.dnn.blobFromImage(obraz, 1 / 127.5, (96, 64), (127.5, 127.5, 127.5))
+    else:
+        sciezka = modele / "ch_PP-OCRv3_det_infer.onnx"
+        mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+        std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+        wejscie = ((obraz.astype(np.float32) / 255.0 - mean) / std).transpose(2, 0, 1)[np.newaxis]
     oryginalny = ort.InferenceSession(str(sciezka), providers=["CPUExecutionProvider"])
-    wejscie = cv2.dnn.blobFromImage(obraz, 1 / 127.5, (96, 64), (127.5, 127.5, 127.5))
     oczekiwana = oryginalny.run(None, {oryginalny.get_inputs()[0].name: wejscie})[0]
     nowy = ort.InferenceSession(tekst.model_z_bajtami(), providers=["CPUExecutionProvider"])
     mapa = nowy.run(None, {"obraz": obraz[np.newaxis]})[0]
     assert mapa.shape == oczekiwana.shape
     assert np.abs(mapa - oczekiwana).max() < 1e-4
+
+
+# prawdziwy RapidOCR znajduje i odczytuje napis na klatce (zgodnosc 1.2.x i 1.4.x)
+def test_prawdziwy_rapidocr_wykrywa_i_czyta():
+    pytest.importorskip("rapidocr_onnxruntime")
+    detektor = tekst.zrob_detektor_tekstu()
+    klatka = np.full((128, 320, 3), 255, dtype=np.uint8)
+    assert detektor.znajdz(klatka) == []
+    cv2.putText(klatka, "Jan Kowalski", (15, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 2)
+    ramki = detektor.znajdz(klatka)
+    assert len(ramki) >= 1
+    wyniki = detektor.odczytaj(klatka, ramki)
+    assert any("Jan" in napis or "Kowalski" in napis for napis, _ in wyniki)
 
 
 # rozmycie zmienia napis, a reszta klatki zostaje

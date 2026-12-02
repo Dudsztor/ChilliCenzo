@@ -66,16 +66,23 @@ def zrob_detektor_tekstu(gpu_id=None):
         from rapidocr_onnxruntime import RapidOCR
     except ImportError:
         raise BrakDetektora("Brak biblioteki RapidOCR. Zainstaluj ją według README (sekcja Instalacja).")
+
+    def utworz():
+        # rapidocr 1.4+ przyjmuje det_use_dml/rec_use_dml/use_cls; starszy 1.2.x (np. na Pythonie 3.14) ma use_angle_cls
+        try:
+            return RapidOCR(det_use_dml=False, rec_use_dml=False, use_cls=False)
+        except KeyError:
+            return RapidOCR(use_angle_cls=False)
+
     # wykrywanie liczymy na karcie graficznej we wlasnych sesjach (DetektorTekstu.sesja_dla),
     # wiec sesja wykrywania z RapidOCR jest na procesorze i nieuzywana (bierzemy z niej tylko obrobke wyniku)
     # odczyt na procesorze: dla 1-2 malych wycinkow jest tak samo szybki, a nie zajmuje karty
     # (na karcie kazdy wycinek o innej szerokosci to nowe przeliczanie modelu przez DirectML)
-    # cls (obracanie napisow) nie jest potrzebne
-    return DetektorTekstu(lambda: RapidOCR(det_use_dml=False, rec_use_dml=False, use_cls=False), gpu_id=gpu_id)
+    return DetektorTekstu(utworz, gpu_id=gpu_id)
 
 
 # model wykrywania z RapidOCR, ktory przyjmuje zwykla klatke (bajty 0-255, wiersze x kolumny x BGR)
-# zamiana na liczby, normalizacja (piksel / 127.5 - 1) i przestawienie osi dzieje sie na karcie,
+# zamiana na liczby, normalizacja i przestawienie osi dzieje sie na karcie,
 # a nie w numpy/OpenCV na procesorze: dla 1920x1088 to bylo ok. 14 ms (pod obciazeniem ok. 28 ms)
 # i 4 razy wiecej danych do przeslania na karte (liczby float zamiast bajtow), wynik jest ten sam
 def model_z_bajtami():
@@ -83,16 +90,30 @@ def model_z_bajtami():
     import rapidocr_onnxruntime
     from onnx import TensorProto, helper
 
-    sciezka = Path(rapidocr_onnxruntime.__file__).parent / "models" / "ch_PP-OCRv4_det_infer.onnx"
+    folder_modeli = Path(rapidocr_onnxruntime.__file__).parent / "models"
+    sciezka = folder_modeli / "ch_PP-OCRv4_det_infer.onnx"
+    jest_v4 = sciezka.exists()
+    if not jest_v4:
+        sciezka = folder_modeli / "ch_PP-OCRv3_det_infer.onnx"
     model = onnx.load(str(sciezka))
     graf = model.graph
     stare_wejscie = graf.input[0].name
     graf.input.remove(graf.input[0])
     graf.input.insert(0, helper.make_tensor_value_info("obraz", TensorProto.UINT8, [1, "wys", "szer", 3]))
-    graf.initializer.extend([
-        helper.make_tensor("skala_obrazu", TensorProto.FLOAT, [], [1 / 127.5]),
-        helper.make_tensor("jeden", TensorProto.FLOAT, [], [1.0]),
-    ])
+    if jest_v4:
+        skala = helper.make_tensor("skala_obrazu", TensorProto.FLOAT, [], [1 / 127.5])
+        przesuniecie = helper.make_tensor("jeden", TensorProto.FLOAT, [], [1.0])
+    else:
+        # PP-OCRv3 (rapidocr 1.2.x): (x / 255 - mean) / std
+        mean = [0.485, 0.456, 0.406]
+        std = [0.229, 0.224, 0.225]
+        skala = helper.make_tensor(
+            "skala_obrazu", TensorProto.FLOAT, [1, 3, 1, 1], [1.0 / (255.0 * s) for s in std]
+        )
+        przesuniecie = helper.make_tensor(
+            "jeden", TensorProto.FLOAT, [1, 3, 1, 1], [m / s for m, s in zip(mean, std)]
+        )
+    graf.initializer.extend([skala, przesuniecie])
     nowe = [
         helper.make_node("Cast", ["obraz"], ["obraz_liczby"], to=TensorProto.FLOAT),
         helper.make_node("Transpose", ["obraz_liczby"], ["obraz_nchw"], perm=[0, 3, 1, 2]),
@@ -148,10 +169,15 @@ class DetektorTekstu:
         # na karcie tylko jeden model naraz (patrz twarze.py)
         with BLOKADA_KARTY:
             mapa = sesja.run(None, {"obraz": obraz})[0]
-        wykrywanie = self.ocr.text_det
+        wykrywanie = getattr(self.ocr, "text_det", None) or self.ocr.text_detector
         wykrywanie.postprocess_op.box_thresh = PROG_PEWNOSCI
         # wyniki od razu przeliczone na wymiary oryginalnej klatki
-        ramki, _ = wykrywanie.postprocess_op(mapa, (wys, szer))
+        if hasattr(self.ocr, "text_det"):
+            ramki, _ = wykrywanie.postprocess_op(mapa, (wys, szer))
+        else:
+            ramki = wykrywanie.postprocess_op(
+                mapa, np.array([[wys, szer, 1.0, 1.0]], dtype=np.float32)
+            )[0]["points"]
         ramki = wykrywanie.filter_tag_det_res(ramki, (wys, szer))
         return list(ramki)
 
@@ -160,13 +186,14 @@ class DetektorTekstu:
     def odczytaj(self, klatka, lista_rogow, obroc=False):
         if not lista_rogow:
             return []
-        wycinki = self.ocr.get_crop_img_list(klatka, np.array(lista_rogow))
+        wycinki = self.ocr.get_crop_img_list(klatka, np.array(lista_rogow, dtype=np.float32))
         if obroc:
             wycinki = [cv2.rotate(wycinek, cv2.ROTATE_180) for wycinek in wycinki]
         # z dlugiej linijki czytamy tylko poczatek: do decyzji (napis / nie napis) wystarczy kilka znakow,
         # a czas odczytu rosnie z dlugoscia linijki
         wycinki = [w[:, :max(1, MAKS_DLUGOSC_ODCZYTU * w.shape[0])] for w in wycinki]
-        odczyty, _ = self.ocr.text_rec(wycinki)
+        odczyt_fn = getattr(self.ocr, "text_rec", None) or self.ocr.text_recognizer
+        odczyty, _ = odczyt_fn(wycinki)
         return [(odczyt[0], odczyt[1]) for odczyt in odczyty]
 
 
