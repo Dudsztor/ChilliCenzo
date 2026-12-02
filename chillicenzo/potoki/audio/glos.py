@@ -19,11 +19,12 @@ log = logging.getLogger(__name__)
 CZESTOTLIWOSC = 16000
 # polski model spaCy do rozpoznawania imion i nazwisk
 MODEL_SPACY = "pl_core_news_lg"
-# dokladniejsze dekodowanie (5 zamiast 1), przy calym pliku prawie nie wydluza pracy
+# dokladniejsze dekodowanie na GPU (beam=5); na CPU w trybie strumieniowym beam=1 jest 2-3x szybsze
 DOKLADNOSC_WHISPERA = 5
-# ile watkow procesora dostaje Whisper (domyslnie bral 8 z 12 i spowalnial obraz liczony w tym samym czasie;
-# na 4 watkach i tak konczy dlugo przed obrazem; mozna nadpisac przez CHILLICENZO_WATKI_AUDIO)
-WATKI_WHISPERA = int(os.environ.get("CHILLICENZO_WATKI_AUDIO") or "4")
+DOKLADNOSC_WHISPERA_CPU = int(os.environ.get("CHILLICENZO_BEAM_CPU") or "1")
+MODEL_WHISPERA = os.environ.get("CHILLICENZO_MODEL_WHISPER") or "small"
+# ile watkow procesora dostaje Whisper (domyslnie polowa watkow CPU w przedziale 4..8; nadpisanie: CHILLICENZO_WATKI_AUDIO)
+WATKI_WHISPERA = int(os.environ.get("CHILLICENZO_WATKI_AUDIO") or str(max(4, min(8, (os.cpu_count() or 8) // 2))))
 
 
 def pobierz_watki_audio(watki=None):
@@ -87,7 +88,10 @@ def silnik_na_karcie(AudioCensorEngine):
     if not czy_whisper_na_karcie():
         return None
     try:
-        silnik = AudioCensorEngine(beam_size=DOKLADNOSC_WHISPERA, device="cuda", compute_type=TYP_NA_KARCIE)
+        model_name = os.environ.get("CHILLICENZO_MODEL_WHISPER") or MODEL_WHISPERA
+        silnik = AudioCensorEngine(
+            model_size=model_name, beam_size=DOKLADNOSC_WHISPERA, device="cuda", compute_type=TYP_NA_KARCIE
+        )
         silnik._transcribe_pcm(np.zeros(CZESTOTLIWOSC, np.float32), 0.0)
         return silnik
     except Exception:
@@ -112,12 +116,19 @@ def zrob_silnik_audio(watki=None):
     start = time.time()
     silnik = silnik_na_karcie(AudioCensorEngine)
     if silnik is None:
-        silnik = AudioCensorEngine(beam_size=DOKLADNOSC_WHISPERA, cpu_threads=liczba_watkow)
+        beam_cpu = max(1, int(os.environ.get("CHILLICENZO_BEAM_CPU") or DOKLADNOSC_WHISPERA_CPU))
+        model_name = os.environ.get("CHILLICENZO_MODEL_WHISPER") or MODEL_WHISPERA
+        silnik = AudioCensorEngine(
+            model_size=model_name, beam_size=beam_cpu, cpu_threads=liczba_watkow
+        )
         try:
             silnik.whisper
         except RuntimeError as blad:
             raise BrakModeluMowy(str(blad))
-        log.info("Whisper wczytany w %.1f s (procesor, %d watki)", time.time() - start, liczba_watkow)
+        log.info(
+            "Whisper wczytany w %.1f s (procesor, %d watki, beam=%d, model=%s)",
+            time.time() - start, liczba_watkow, beam_cpu, model_name,
+        )
     else:
         log.info("Whisper wczytany w %.1f s (karta graficzna)", time.time() - start)
     start = time.time()

@@ -314,23 +314,44 @@ def czytaj_dzwiek(sciezka, czestotliwosc):
 
 
 # sprawdzone raz koder: None = jeszcze nie sprawdzalismy
-KODER = {"karta": None}
+KODER = {"karta": None, "typ": None}
 
 
-# czy ffmpeg umie kodowac na karcie graficznej NVIDIA (NVENC)
+def _sprawdz_koder(kodek):
+    try:
+        wynik = subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=black:s=256x256:d=0.2",
+             "-c:v", kodek, "-f", "null", "-"],
+            capture_output=True, timeout=LIMIT_CZASU,
+        )
+        return wynik.returncode == 0
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return False
+
+
+# czy ffmpeg umie kodowac na karcie graficznej (NVENC lub AMD AMF)
 # sprawdzamy raz, kodujac kilka czarnych klatek, bo samo "jest na liscie" nie znaczy, ze dziala
+def wykryj_koder_karty():
+    if KODER["typ"] is None:
+        if _sprawdz_koder("h264_nvenc"):
+            KODER["typ"] = "nvenc"
+            KODER["karta"] = True
+            opis = "karta graficzna (NVENC)"
+        elif _sprawdz_koder("h264_amf"):
+            KODER["typ"] = "amf"
+            KODER["karta"] = False
+            opis = "karta graficzna (AMD AMF)"
+        else:
+            KODER["typ"] = ""
+            KODER["karta"] = False
+            opis = "procesor (x264)"
+        log.info("Kodowanie filmu: %s", opis)
+    return KODER["typ"]
+
+
 def czy_nvenc():
     if KODER["karta"] is None:
-        try:
-            wynik = subprocess.run(
-                ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=black:s=256x256:d=0.2",
-                 "-c:v", "h264_nvenc", "-f", "null", "-"],
-                capture_output=True, timeout=LIMIT_CZASU,
-            )
-            KODER["karta"] = wynik.returncode == 0
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            KODER["karta"] = False
-        log.info("Kodowanie filmu: %s", "karta graficzna (NVENC)" if KODER["karta"] else "procesor (x264)")
+        wykryj_koder_karty()
     return KODER["karta"]
 
 
@@ -341,9 +362,13 @@ KODEK_AUDIO = ["-c:a", "libmp3lame", "-b:a", "192k"]
 
 # karta graficzna koduje 4K kilka razy szybciej i nie zabiera procesora (Whisper liczy w tym czasie)
 def opcje_kodera(szerokosc, wysokosc):
-    if max(szerokosc, wysokosc) <= MAKS_BOK_KARTY and czy_nvenc():
-        # cq 23 = taka jakosc i wielkosc pliku jak crf 20 w x264 (sprawdzone na filmie 4K)
-        return ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0"]
+    if 128 <= min(szerokosc, wysokosc) and max(szerokosc, wysokosc) <= MAKS_BOK_KARTY:
+        typ = wykryj_koder_karty()
+        if typ == "nvenc":
+            # cq 23 = taka jakosc i wielkosc pliku jak crf 20 w x264 (sprawdzone na filmie 4K)
+            return ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0"]
+        if typ == "amf":
+            return ["-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "22", "-qp_p", "22"]
     return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]
 
 

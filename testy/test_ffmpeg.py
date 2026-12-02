@@ -84,3 +84,21 @@ def test_to_nie_film(tmp_path):
     plik.write_bytes(b"to nie jest film")
     with pytest.raises(BladFilmu):
         odczytaj_film(plik)
+
+
+# wybor kodera: NVENC -> AMD AMF -> x264
+def test_opcje_kodera_amf_i_x264(monkeypatch):
+    monkeypatch.setitem(ffmpeg.KODER, "typ", None)
+    monkeypatch.setitem(ffmpeg.KODER, "karta", None)
+    monkeypatch.setattr(ffmpeg, "_sprawdz_koder", lambda kodek: kodek == "h264_amf")
+    opcje = ffmpeg.opcje_kodera(1920, 1080)
+    assert "h264_amf" in opcje
+    assert ffmpeg.czy_nvenc() is False
+
+    # zbyt mala klatka -> fallback na libx264
+    assert "libx264" in ffmpeg.opcje_kodera(64, 64)
+
+    monkeypatch.setitem(ffmpeg.KODER, "typ", None)
+    monkeypatch.setitem(ffmpeg.KODER, "karta", None)
+    monkeypatch.setattr(ffmpeg, "_sprawdz_koder", lambda kodek: False)
+    assert "libx264" in ffmpeg.opcje_kodera(1920, 1080)

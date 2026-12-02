@@ -506,7 +506,7 @@ def main():
     parser.add_argument("--wynik")
     parser.add_argument("--atrapy", default="")
     parser.add_argument("--gpu-id", type=int, default=None)
-    parser.add_argument("--chunk-s", type=float, default=3.0)
+    parser.add_argument("--chunk-s", type=float, default=5.0)
     parser.add_argument("--watki-audio", type=int, default=None)
     parser.add_argument("--poltony", type=float, default=0.0)
     parser.add_argument("--opoznienie-s", type=float, default=6.0)

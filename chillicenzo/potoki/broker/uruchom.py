@@ -181,7 +181,7 @@ def czekaj_na_rure(sciezka, procesy, limit_s=30.0):
 # postep = funkcja z procentem (0-100)
 # zwraca slownik ze statystykami
 def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=None, sciezka_dzwieku=None,
-                   rtsp_url=None, wyjscie_rtsp=None, gpu_id=None, chunk_s=3.0, watki_audio=None,
+                   rtsp_url=None, wyjscie_rtsp=None, gpu_id=None, chunk_s=5.0, watki_audio=None,
                    opoznienie_s=6.0, czas_rtsp=None, info_strumienia=None):
     zbuduj_programy()
     if wejscie is None and rtsp_url is None:

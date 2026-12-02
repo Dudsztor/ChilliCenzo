@@ -838,7 +838,7 @@ def test_konfiguracja_gpu_i_watkow(monkeypatch):
     zapisane_watki = []
 
     class UdanyAudioEngine:
-        def __init__(self, beam_size=5, cpu_threads=4):
+        def __init__(self, model_size="small", beam_size=5, cpu_threads=4):
             zapisane_watki.append(cpu_threads)
             self.whisper = object()
             self._pii = types.SimpleNamespace(nlp=object())
