@@ -285,7 +285,8 @@ def test_nowe_zadanie_listy(app, monkeypatch):
 
     # do wyboru tylko filmy, ktore mozna przetworzyc
     assert [f["nazwa"] for f in zakladka.filmy] == ["a.mp4", "c.mp4"]
-    assert zakladka.przycisk_z_listy.isChecked()
+    assert zakladka.pole_film.isEnabled()
+    assert not hasattr(zakladka, "pole_plik")  # nie ma juz opcji "Nowy plik"
 
     # reporter z listy trafia do ustawien
     assert zakladka.pole_reporter.count() == 2

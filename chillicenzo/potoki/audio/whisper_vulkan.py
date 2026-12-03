@@ -148,6 +148,17 @@ def parsuj_slowa_verbose_json(dane: dict, chunk_offset_sec: float, word_token_cl
     return slowa
 
 
+def srodowisko_vulkan() -> dict:
+    """Zmienne srodowiska dla whisper-server.exe bez nakladek Vulkan.
+
+    Nakladki z OBS, Steama i Epica potrafia zawiesic start Vulkana na zawsze
+    (serwer nic nie wypisuje i wisi), wtedy mowa szla na procesor zamiast na karte.
+    """
+    srodowisko = dict(os.environ)
+    srodowisko["VK_LOADER_LAYERS_DISABLE"] = "~implicit~"
+    return srodowisko
+
+
 def _wolny_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as gniazdo:
         gniazdo.bind(("127.0.0.1", 0))
@@ -179,13 +190,16 @@ class WhisperVulkanClient:
         self._zamkniety = False
 
         bez_okna = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        start = time.time()
         pomoc = subprocess.run(
             [str(self.sciezka_serwera), "--help"],
             capture_output=True, text=True, timeout=15, creationflags=bez_okna,
+            env=srodowisko_vulkan(),
         )
         wyjscie_pomocy = (pomoc.stdout or "") + "\n" + (pomoc.stderr or "")
         if "ggml_vulkan" not in wyjscie_pomocy:
             raise RuntimeError("whisper-server.exe nie wykryl backendu Vulkan (brak ggml-vulkan.dll).")
+        czas_pomocy = time.time() - start
 
         self.device_id = wybierz_urzadzenie_vulkan(wyjscie_pomocy, gpu_id=gpu_id)
         polecenie = [
@@ -205,6 +219,7 @@ class WhisperVulkanClient:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             creationflags=bez_okna,
+            env=srodowisko_vulkan(),
         )
         # stale oprozniamy stderr, inaczej po kilku zapytaniach zapcha sie bufor 4 KB na Windows
         threading.Thread(
@@ -215,11 +230,14 @@ class WhisperVulkanClient:
         ).start()
         atexit.register(self.zamknij)
 
+        start = time.time()
         try:
             self._czekaj_na_gotowosc(limit_s=30.0)
         except BaseException:
             self.zamknij()
             raise
+        # do szukania, czemu start czasem trwa 2 s, a czasem kilkanascie
+        log.info("whisper-server: sprawdzenie Vulkana %.1f s, start serwera %.1f s", czas_pomocy, time.time() - start)
 
     def _odprowadz_stderr(self, potok) -> None:
         if potok is None:
@@ -410,7 +428,8 @@ def zapewnij_whisper_vulkan(
 
         bez_okna = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         wynik = subprocess.run(
-            [str(serwer), "--help"], capture_output=True, text=True, timeout=15, creationflags=bez_okna
+            [str(serwer), "--help"], capture_output=True, text=True, timeout=15, creationflags=bez_okna,
+            env=srodowisko_vulkan(),
         )
         if wynik.returncode != 0 or "ggml_vulkan" not in (wynik.stdout + wynik.stderr):
             raise RuntimeError("whisper-server.exe nie zaladowal backendu Vulkan.")

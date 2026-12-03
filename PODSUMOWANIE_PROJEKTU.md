@@ -135,7 +135,7 @@ U góry widać, kto jest zalogowany. `Ctrl+Tab` przełącza zakładki, a po wej�
 
 ### 6.2 Nowe zadanie
 
-- **Film:** jeden z wgranych (status `OCZEKUJE` albo `ODRZUCONY`, czyli do ponownego przetworzenia) albo nowy plik z dysku. Nowy plik jest najpierw wgrywany do magazynu.
+- **Film:** jeden z wgranych (status `OCZEKUJE` albo `ODRZUCONY`, czyli do ponownego przetworzenia). Nowe filmy wgrywa się w zakładce „Zadania”.
 - **Co anonimizować:**
   - pola wyboru Twarze, Tekst i tablice, Głos,
   - przesunięcie głosu od −12 do +12 półtonów (domyślnie +4).
