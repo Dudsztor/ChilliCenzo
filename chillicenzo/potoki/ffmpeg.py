@@ -92,7 +92,8 @@ def odczytaj_film(sciezka, wymagaj_dlugosci=True):
         polecenie += ["-rtsp_transport", "tcp"]
     polecenie += [
         "-select_streams", "v:0",
-        "-show_entries", "stream=codec_name,width,height,duration,r_frame_rate,avg_frame_rate:format=duration",
+        "-show_entries", "stream=codec_name,width,height,duration,r_frame_rate,avg_frame_rate:stream_side_data=rotation"
+        ":format=duration",
         "-of", "json", str(sciezka),
     ]
     try:
@@ -131,17 +132,37 @@ def odczytaj_film(sciezka, wymagaj_dlugosci=True):
     if not obraz.get("width") or not obraz.get("height"):
         raise BladFilmu("Nie udało się ustalić rozdzielczości filmu.")
 
+    # filmy z telefonu maja obraz zapisany "bokiem" albo do gory nogami i tylko znacznik obrotu,
+    # ffmpeg przy dekodowaniu sam go obraca, wiec podajemy rozmiar juz po obrocie
+    obrot = odczytaj_obrot(obraz)
+    szerokosc = int(obraz["width"])
+    wysokosc = int(obraz["height"])
+    if obrot in (90, 270):
+        szerokosc, wysokosc = wysokosc, szerokosc
+
     # bierzemy tylko to co nas interesuje
     return {
         "kodek": obraz.get("codec_name", ""),
-        "szerokosc": int(obraz["width"]),
-        "wysokosc": int(obraz["height"]),
+        "szerokosc": szerokosc,
+        "wysokosc": wysokosc,
+        # o ile stopni (zgodnie z zegarem) trzeba obrocic zapisany obraz: 0, 90, 180 albo 270
+        "obrot": obrot,
         "dlugosc": dlugosc,
         # avg_frame_rate = prawdziwa srednia liczba klatek
         # r_frame_rate w filmach z telefonu bywa zawyzone (np. 120 przy nagraniu 30 kl/s),
         # wtedy przetwarzalismy kazda klatke 4 razy, wiec bierzemy je tylko jak sredniej nie ma
         "fps": odczytaj_fps(obraz.get("avg_frame_rate"), odczytaj_fps(obraz.get("r_frame_rate"))),
     }
+
+
+# obrot ze znacznika filmu (display matrix), tak samo jak liczy go ffmpeg przy automatycznym obracaniu
+# ffprobe podaje np. -90 dla filmu nagranego pionowo telefonem, to znaczy obrot o 90 zgodnie z zegarem
+def odczytaj_obrot(obraz):
+    for dane in obraz.get("side_data_list", []):
+        kat = na_liczbe(dane.get("rotation"))
+        if kat is not None:
+            return int(round(-kat / 90)) % 4 * 90
+    return 0
 
 
 # ffprobe podaje klatki na sekunde jako ulamek, np. "30000/1001"
