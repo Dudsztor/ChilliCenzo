@@ -500,6 +500,7 @@ ROLE = {"twarze": Twarze, "tekst": Tekst, "mowa": Mowa}
 
 
 def main():
+    sys.stdout = sys.stderr
     parser = argparse.ArgumentParser()
     parser.add_argument("--rola", required=True, choices=list(ROLE))
     parser.add_argument("--id", required=True)

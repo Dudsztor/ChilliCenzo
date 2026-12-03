@@ -98,6 +98,8 @@ class Procesy:
 
     def uruchom(self, nazwa, polecenie, **opcje):
         plik_logu = open(self.folder_logow / f"{nazwa}.log", "wb")
+        opcje.setdefault("stdin", subprocess.DEVNULL)
+        opcje.setdefault("stdout", plik_logu)
         proces = subprocess.Popen(polecenie, stderr=plik_logu, creationflags=BEZ_OKNA, **opcje)
         self.lista.append((nazwa, proces, plik_logu))
         return proces
@@ -108,6 +110,7 @@ class Procesy:
             if nazwa in pomijane:
                 continue
             if proces.poll() is not None and proces.returncode != 0:
+                log.error("Proces %s padl z kodem %s (0x%X)", nazwa, proces.returncode, proces.returncode & 0xFFFFFFFF)
                 return nazwa
         return None
 
