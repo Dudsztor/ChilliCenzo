@@ -32,12 +32,71 @@ log = logging.getLogger("pracownik")
 KRATKI_TWARZY = 8
 
 
+# ---------- klatka yuv420p z pamieci -> BGR ----------
+
+# plaszczyzny Y, U, V klatki yuv420p (tak jak w pamieci: wys * 3/2 wierszy po szer bajtow)
+def plaszczyzny(yuv, szer, wys):
+    plaski = yuv.reshape(-1)
+    p, q = szer * wys, szer * wys // 4
+    return (plaski[:p].reshape(wys, szer),
+            plaski[p:p + q].reshape(wys // 2, szer // 2),
+            plaski[p + q:p + 2 * q].reshape(wys // 2, szer // 2))
+
+
+# yuv420p z trzech plaszczyzn -> BGR (te same kolory co cv2.COLOR_YUV2BGR_I420 na calej klatce)
+def zloz_bgr(y, u, v):
+    wys, szer = y.shape
+    i420 = np.empty((wys * 3 // 2, szer), np.uint8)
+    plaski = i420.reshape(-1)
+    p, q = szer * wys, szer * wys // 4
+    plaski[:p] = y.reshape(-1)
+    plaski[p:p + q] = np.ascontiguousarray(u).reshape(-1)
+    plaski[p + q:] = np.ascontiguousarray(v).reshape(-1)
+    return cv2.cvtColor(i420, cv2.COLOR_YUV2BGR_I420)
+
+
+# klatka zmniejszona do (nowa_szer, nowa_wys) jako BGR (wymiary parzyste)
+# najpierw zmniejszamy plaszczyzny Y, U, V, a dopiero potem zamieniamy na BGR: przy 4K zamiana calej
+# klatki (25 MB BGR) tylko po to, zeby ja zaraz zmniejszyc, kosztowala kilka razy wiecej
+def yuv_do_bgr(yuv, szer, wys, nowa_szer, nowa_wys):
+    if (nowa_szer, nowa_wys) == (szer, wys):
+        return cv2.cvtColor(yuv, cv2.COLOR_YUV2BGR_I420)
+    y, u, v = plaszczyzny(yuv, szer, wys)
+    rozmiar_uv = (nowa_szer // 2, nowa_wys // 2)
+    return zloz_bgr(cv2.resize(y, (nowa_szer, nowa_wys), interpolation=cv2.INTER_LINEAR),
+                    cv2.resize(u, rozmiar_uv, interpolation=cv2.INTER_LINEAR),
+                    cv2.resize(v, rozmiar_uv, interpolation=cv2.INTER_LINEAR))
+
+
+# wycinek pelnej klatki (x1, y1, x2, y2) jako BGR, przyciety do klatki i wyrownany do parzystych pikseli
+# zwraca (obraz, (x0, y0)) = obraz i polozenie jego lewego gornego rogu w klatce
+def wycinek_bgr(yuv, szer, wys, x1, y1, x2, y2):
+    x1, y1 = max(0, x1) // 2 * 2, max(0, y1) // 2 * 2
+    x2, y2 = min(szer, (x2 + 1) // 2 * 2), min(wys, (y2 + 1) // 2 * 2)
+    if x2 <= x1 or y2 <= y1:
+        return np.zeros((2, 2, 3), np.uint8), (x1, y1)
+    y, u, v = plaszczyzny(yuv, szer, wys)
+    obraz = zloz_bgr(y[y1:y2, x1:x2], u[y1 // 2:y2 // 2, x1 // 2:x2 // 2], v[y1 // 2:y2 // 2, x1 // 2:x2 // 2])
+    return obraz, (x1, y1)
+
+
+# wymiary zmniejszonej kopii: skala tak, zeby kopia miescila sie w (maks_szer, maks_wys), wymiary parzyste
+# zwraca ((szer, wys) kopii, (sx, sy) = ile razy pomnozyc wspolrzedne z kopii, zeby pasowaly do klatki)
+def rozmiar_kopii(szer, wys, maks_szer, maks_wys):
+    skala = min(1.0, maks_szer / szer, maks_wys / wys)
+    if skala >= 1.0:
+        return (szer, wys), (1.0, 1.0)
+    nowa_szer = max(2, int(szer * skala) // 2 * 2)
+    nowa_wys = max(2, int(wys * skala) // 2 * 2)
+    return (nowa_szer, nowa_wys), (szer / nowa_szer, wys / nowa_wys)
+
+
 # ---------- atrapy (do testow) ----------
 
 # zawsze widzi jedna twarz
 class AtrapaTwarzy:
     def process_frame(self, frame, target_embedding, stream_id="default", fps=30.0, apply_blur=False,
-                      przesuniecie=None, rozmiar=None):
+                      przesuniecie=None, rozmiar=None, skala=None, wycinek=None):
         return [{"track_id": 1, "bbox": [100, 80, 160, 140], "censor": True}]
 
     def reset_stream(self, stream_id="default"):
@@ -103,6 +162,9 @@ class Twarze:
         self.rozmiar = (szerokosc, wysokosc)
         # ruch kamery, zeby ramki twarzy szly za obrazem miedzy wykryciami
         self.ruch = tekst.RuchKamery()
+        # wykrywanie idzie na kopii zmniejszonej do rozmiaru wykrywania modelu (np. 4K -> 796x448),
+        # ramki wracaja w pikselach pelnej klatki, a twarz do rozpoznawania wycinamy z pelnej klatki
+        self.kopia, self.skala = (szerokosc, wysokosc), (1.0, 1.0)
         if argumenty.atrapy == "blad":
             raise twarze.BrakDetektora("brak modelu")
         if argumenty.atrapy:
@@ -113,8 +175,9 @@ class Twarze:
         self.silnik = twarze.zrob_silnik(gpu_id=argumenty.gpu_id)
         self.wektor = twarze.wektor_reportera(self.silnik, argumenty.zdjecie or [])
         twarze.ustaw_rozmiar_wykrywania(self.silnik, szerokosc, wysokosc)
+        self.kopia, self.skala = rozmiar_kopii(szerokosc, wysokosc, *twarze.rozmiar_wykrywania(szerokosc, wysokosc))
         # pierwsze wykrywanie w nowym rozmiarze kompiluje model na karcie (ok. 2 s), robimy to przed startem
-        pusta = np.zeros((wysokosc, szerokosc, 3), np.uint8)
+        pusta = np.zeros((self.kopia[1], self.kopia[0], 3), np.uint8)
         self.silnik.det_model.detect(pusta, max_num=0, metric="default")
         self.silnik.rec_model.get_feat([np.zeros((112, 112, 3), np.uint8)])
         log.info("Model twarzy gotowy w %.1f s", time.time() - start)
@@ -125,12 +188,19 @@ class Twarze:
         yuv = polaczenie.klatka_yuv(miejsce)
         dx, dy, _ = self.ruch.zmierz(yuv[:self.rozmiar[1]])
         # obraz BGR tylko w klatkach z wykrywaniem (w pozostalych tracker tylko przesuwa ramki)
+        szer, wys = self.rozmiar
         klatka = None
         if not hasattr(self.silnik, "czy_wykrywanie") or self.silnik.czy_wykrywanie(self.strumien):
-            klatka = cv2.cvtColor(yuv, cv2.COLOR_YUV2BGR_I420)
+            klatka = yuv_do_bgr(yuv, szer, wys, *self.kopia)
+        skala = self.skala if self.kopia != self.rozmiar else None
+
+        def wycinek(x1, y1, x2, y2):
+            return wycinek_bgr(yuv, szer, wys, x1, y1, x2, y2)
+
         ramki = []
         for twarz in self.silnik.process_frame(klatka, self.wektor, stream_id=self.strumien, fps=self.fps,
-                                               apply_blur=False, przesuniecie=(dx, dy), rozmiar=self.rozmiar):
+                                               apply_blur=False, przesuniecie=(dx, dy), rozmiar=self.rozmiar,
+                                               skala=skala, wycinek=wycinek):
             if not twarz["censor"]:
                 continue
             self.rozmazane_tory.add(twarz["track_id"])
@@ -155,16 +225,17 @@ class Tekst:
         from chillicenzo.potoki.wideo import tekst
 
         self.tekst = tekst
+        self.rozmiar = (szerokosc, wysokosc)
+        # tekst szukamy na kopii z dluzszym bokiem MAKS_BOK (np. 4K -> 1920x1080), jak w kopia_do_tekstu
+        self.kopia, skale = rozmiar_kopii(szerokosc, wysokosc, tekst.MAKS_BOK, tekst.MAKS_BOK)
+        self.skala = max(skale)
         start = time.time()
         if argumenty.atrapy:
             detektor = AtrapaTekstu()
         else:
             detektor = tekst.zrob_detektor_tekstu(gpu_id=argumenty.gpu_id)
             # rozgrzanie modelu w rozmiarze tego filmu (patrz Twarze)
-            pusta = np.zeros((wysokosc, szerokosc, 3), np.uint8)
-            if max(szerokosc, wysokosc) > tekst.MAKS_BOK:
-                pusta, _ = tekst.kopia_do_tekstu(pusta)
-            detektor.znajdz(pusta)
+            detektor.znajdz(np.zeros((self.kopia[1], self.kopia[0], 3), np.uint8))
             log.info("Detektor tekstu gotowy w %.1f s", time.time() - start)
         self.w_tle = tekst.TekstWTle(detektor, rozmiar=(szerokosc, wysokosc))
         self.ruch = tekst.RuchKamery()
@@ -182,10 +253,10 @@ class Tekst:
         oryginal = None
         skala = 1.0
         # tekst szukamy co kilka klatek, tylko te zamieniamy na BGR
+        # (od razu zmniejszone, patrz yuv_do_bgr)
         if nr % self.tekst.CO_ILE_KLATEK == 0:
-            oryginal = cv2.cvtColor(yuv, cv2.COLOR_YUV2BGR_I420)
-            if max(oryginal.shape[:2]) > self.tekst.MAKS_BOK:
-                oryginal, skala = self.tekst.kopia_do_tekstu(oryginal)
+            oryginal = yuv_do_bgr(yuv, *self.rozmiar, *self.kopia)
+            skala = self.skala
         gotowe = self.w_tle.dodaj(nr, None, oryginal, skala, przesuniecie=(dx, dy))
         czas = int((time.perf_counter() - start) * 1e6)
         return self.wyniki(gotowe, czas)

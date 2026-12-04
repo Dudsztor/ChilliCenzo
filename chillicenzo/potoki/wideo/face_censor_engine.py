@@ -208,6 +208,19 @@ class FaceCensorEngine:
             min(img_h, int(y2 + py)),
         )
 
+    # twarz 112x112 do rozpoznawania z wycinka pelnej klatki (zamiast z calej klatki BGR)
+    # norm_crop ustawia 5 punktow twarzy we wzorcu 112x112, w ktorym punkty zajmuja ok. 1/3 boku,
+    # wiec zapas 3 x rozpietosc punktow z kazdej strony z nadwyzka miesci caly obraz wyjsciowy
+    # (poza klatka i tak jest czarne, tak jak przy calej klatce)
+    @staticmethod
+    def _wyrownaj_z_wycinka(wycinek, kps):
+        kps = np.asarray(kps, dtype=np.float32)
+        lo, hi = kps.min(axis=0), kps.max(axis=0)
+        zapas = 3.0 * float(max(hi - lo)) + 8.0
+        obraz, (x0, y0) = wycinek(int(np.floor(lo[0] - zapas)), int(np.floor(lo[1] - zapas)),
+                                  int(np.ceil(hi[0] + zapas)), int(np.ceil(hi[1] + zapas)))
+        return face_align.norm_crop(obraz, landmark=kps - np.array([x0, y0], dtype=np.float32))
+
     @staticmethod
     def apply_pixel_blur(frame: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> None:
         roi = frame[y1:y2, x1:x2]
@@ -226,6 +239,8 @@ class FaceCensorEngine:
         apply_blur: bool = False,
         przesuniecie=None,
         rozmiar=None,
+        skala=None,
+        wycinek=None,
     ) -> list[dict]:
         """
         Przetwarza pojedynczą klatkę BGR.
@@ -233,8 +248,14 @@ class FaceCensorEngine:
         oraz flagą `censor`. Jeśli `apply_blur=True`, modyfikuje `frame` w miejscu.
         przesuniecie = (dx, dy) obrazu względem poprzedniej klatki (ruch kamery) albo None.
         frame może być None w klatce bez wykrywania (patrz czy_wykrywanie), wtedy rozmiar = (szer, wys).
+        skala = (sx, sy): frame to zmniejszona kopia klatki o rozmiarze `rozmiar` (tylko do wykrywania),
+        ramki i punkty z wykrycia mnożymy przez skalę, żeby pasowały do pełnej klatki.
+        wycinek = funkcja (x1, y1, x2, y2) -> (obraz BGR, (x0, y0)) z pełnej klatki: twarz do rozpoznawania
+        wycinamy z pełnej rozdzielczości, a nie ze zmniejszonej kopii.
         """
-        if frame is not None:
+        if skala is not None:
+            w, h = rozmiar
+        elif frame is not None:
             h, w = frame.shape[:2]
         else:
             w, h = rozmiar
@@ -252,6 +273,13 @@ class FaceCensorEngine:
             if frame is None:
                 raise ValueError("Klatka z wykrywaniem twarzy wymaga obrazu (patrz czy_wykrywanie).")
             bboxes, kpss = self.det_model.detect(frame, max_num=0, metric="default")
+            if skala is not None and bboxes.shape[0] > 0:
+                sx, sy = skala
+                bboxes = bboxes.copy()
+                bboxes[:, [0, 2]] *= sx
+                bboxes[:, [1, 3]] *= sy
+                if kpss is not None:
+                    kpss = kpss * np.array([sx, sy], dtype=np.float32)
             boxes = bboxes[:, :4] if bboxes.shape[0] > 0 else np.empty((0, 4), dtype=np.float32)
             landmarks = kpss if bboxes.shape[0] > 0 else []
             tracked_faces = tracker.update(boxes, landmarks)
@@ -264,7 +292,13 @@ class FaceCensorEngine:
             needs_verify = t_state is None or (frame_idx - t_state["last_verified"]) >= self.reverify_interval
             if needs_verify and kps is not None:
                 try:
-                    aligned = face_align.norm_crop(frame, landmark=kps)
+                    if wycinek is not None:
+                        aligned = self._wyrownaj_z_wycinka(wycinek, kps)
+                    elif skala is not None:
+                        aligned = face_align.norm_crop(
+                            frame, landmark=np.asarray(kps, np.float32) / np.array(skala, np.float32))
+                    else:
+                        aligned = face_align.norm_crop(frame, landmark=kps)
                     verify_jobs.append((tid, aligned))
                 except Exception:
                     pass
