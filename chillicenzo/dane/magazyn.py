@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 from chillicenzo.dane import szyfrowanie
-from chillicenzo.kontrakty import STATUS_OCZEKUJE, STATUS_PRZETWARZANIE
+from chillicenzo.kontrakty import STATUS_NA_ZYWO, STATUS_OCZEKUJE, STATUS_PRZETWARZANIE, STATUS_ZAKONCZONY
 from chillicenzo.potoki.ffmpeg import BladFilmu, ma_dzwiek, odczytaj_film
 
 # wymagania z DIW
@@ -33,6 +33,8 @@ DOMYSLNA_RETENCJA = MAKS_RETENCJA
 # folder magazyn w glownym folderze projektu (dwa poziomy wyzej niz ten plik)
 FOLDER_MAGAZYNU = Path(__file__).parent.parent.parent / "magazyn"
 NAZWA_LISTY = "filmy.json"
+# strumienie na zywo maja osobna liste: nie maja oryginalu, dlugosci ani kodeka jak wgrane filmy
+NAZWA_LISTY_STRUMIENI = "strumienie.json"
 NAZWA_USTAWIEN = "ustawienia.json"
 FOLDER_TYMCZASOWY = "tymczasowe"
 
@@ -229,6 +231,70 @@ def zmien_film(nazwa_pliku, folder=FOLDER_MAGAZYNU, **zmiany):
     raise BladMagazynu("Nie ma takiego filmu na liście.")
 
 
+# ---------- strumienie na zywo ----------
+# wpis: id, nazwa, zrodlo (adres bez hasla), status (NA_ZYWO / ZAKONCZONY), uruchomil, start, koniec,
+# wynik (zaszyfrowany plik w magazynie), wynik_tymczasowy (jawny plik w tymczasowe/ w trakcie nadawania),
+# statystyki i ewentualny blad
+
+def wczytaj_strumienie(folder=FOLDER_MAGAZYNU):
+    plik = Path(folder) / NAZWA_LISTY_STRUMIENI
+    if not plik.exists():
+        return []
+    try:
+        strumienie = szyfrowanie.wczytaj_json(plik)
+    except (OSError, ValueError, szyfrowanie.BladSzyfrowania) as blad:
+        raise BladMagazynu(f"Lista strumieni ({plik}) jest uszkodzona: {blad}")
+    if not isinstance(strumienie, list):
+        raise BladMagazynu(f"Lista strumieni ({plik}) ma zły format.")
+    return strumienie
+
+
+def zapisz_strumienie(strumienie, folder=FOLDER_MAGAZYNU):
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    with blokada:
+        szyfrowanie.zapisz_json(folder / NAZWA_LISTY_STRUMIENI, strumienie)
+
+
+def dodaj_strumien(wpis, folder=FOLDER_MAGAZYNU):
+    with blokada:
+        strumienie = wczytaj_strumienie(folder)
+        strumienie.append(wpis)
+        zapisz_strumienie(strumienie, folder)
+    return wpis
+
+
+def zmien_strumien(id_strumienia, folder=FOLDER_MAGAZYNU, **zmiany):
+    with blokada:
+        strumienie = wczytaj_strumienie(folder)
+        for wpis in strumienie:
+            if wpis["id"] == id_strumienia:
+                wpis.update(zmiany)
+                zapisz_strumienie(strumienie, folder)
+                return wpis
+    raise BladMagazynu("Nie ma takiego strumienia na liście.")
+
+
+# usuniecie wpisu strumienia razem z zapisanym wynikiem
+def usun_strumien(id_strumienia, folder=FOLDER_MAGAZYNU):
+    folder = Path(folder)
+    with blokada:
+        strumienie = wczytaj_strumienie(folder)
+        for wpis in strumienie:
+            if wpis["id"] != id_strumienia:
+                continue
+            if wpis.get("status") == STATUS_NA_ZYWO:
+                raise BladMagazynu("Ten strumień jeszcze trwa. Najpierw go zatrzymaj.")
+            try:
+                if wpis.get("wynik"):
+                    (folder / wpis["wynik"]).unlink(missing_ok=True)
+            except PermissionError:
+                raise BladMagazynu("Plik wyniku jest otwarty w innym programie. Zamknij go i spróbuj jeszcze raz.")
+            except OSError as blad:
+                raise BladMagazynu(f"Nie udało się usunąć pliku: {blad}")
+        zapisz_strumienie([w for w in strumienie if w["id"] != id_strumienia], folder)
+
+
 # ---------- jawne kopie na czas przetwarzania i ogladania ----------
 
 # odszyfrowanie pliku z magazynu do folderu tymczasowego, zwraca sciezke kopii
@@ -416,6 +482,26 @@ def zaszyfruj_stare_pliki(folder=FOLDER_MAGAZYNU):
 # film wraca do kolejki, a niedokonczone wyniki (pliki, ktorych nie ma na liscie) usuwamy
 def napraw_po_przerwaniu(folder=FOLDER_MAGAZYNU):
     folder = Path(folder)
+    # strumien przerwany w trakcie: to, co juz zostalo nadane (fragmentowany MP4), szyfrujemy do magazynu,
+    # zanim wyczyscimy folder tymczasowy
+    strumienie = wczytaj_strumienie(folder) if (folder / NAZWA_LISTY_STRUMIENI).exists() else []
+    for wpis in strumienie:
+        if wpis.get("status") != STATUS_NA_ZYWO:
+            continue
+        log.warning("Strumien %s zostal przerwany (program zamkniety w trakcie nadawania)", wpis["id"])
+        wpis["status"] = STATUS_ZAKONCZONY
+        wpis["blad"] = "Strumień został przerwany (program został zamknięty w trakcie nadawania)."
+        jawny = folder / FOLDER_TYMCZASOWY / wpis.get("wynik_tymczasowy", "")
+        if wpis.get("wynik_tymczasowy") and jawny.is_file() and jawny.stat().st_size > 0:
+            try:
+                zaszyfruj_wynik(jawny, wpis["wynik_tymczasowy"], folder)
+                wpis["wynik"] = wpis["wynik_tymczasowy"]
+            except BladMagazynu:
+                log.exception("Nie udalo sie zachowac wyniku przerwanego strumienia %s", wpis["id"])
+        wpis["wynik_tymczasowy"] = ""
+    if strumienie:
+        zapisz_strumienie(strumienie, folder)
+
     # jawne kopie z poprzedniego uruchomienia nie moga zostac na dysku
     wyczysc_tymczasowe(folder)
     if not (folder / NAZWA_LISTY).exists():
@@ -430,8 +516,8 @@ def napraw_po_przerwaniu(folder=FOLDER_MAGAZYNU):
             film["wynik"] = ""
     zapisz_liste(filmy, folder)
 
-    # pliki uzywane przez liste: oryginaly, wyniki i osobny dzwiek
-    uzywane = set()
+    # pliki uzywane przez liste: oryginaly, wyniki i osobny dzwiek (i wyniki strumieni na zywo)
+    uzywane = {wpis["wynik"] for wpis in strumienie if wpis.get("wynik")}
     for film in filmy:
         uzywane.add(film["plik"])
         for pole in ["wynik", "dzwiek"]:
