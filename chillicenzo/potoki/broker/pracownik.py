@@ -36,7 +36,8 @@ KRATKI_TWARZY = 8
 
 # zawsze widzi jedna twarz
 class AtrapaTwarzy:
-    def process_frame(self, frame, target_embedding, stream_id="default", fps=30.0, apply_blur=False):
+    def process_frame(self, frame, target_embedding, stream_id="default", fps=30.0, apply_blur=False,
+                      przesuniecie=None, rozmiar=None):
         return [{"track_id": 1, "bbox": [100, 80, 160, 140], "censor": True}]
 
     def reset_stream(self, stream_id="default"):
@@ -94,9 +95,14 @@ class Twarze:
     def __init__(self, argumenty, szerokosc, wysokosc):
         from chillicenzo.potoki.wideo import twarze
 
+        from chillicenzo.potoki.wideo import tekst
+
         self.fps = argumenty.fps
         self.strumien = uuid.uuid4().hex
         self.rozmazane_tory = set()
+        self.rozmiar = (szerokosc, wysokosc)
+        # ruch kamery, zeby ramki twarzy szly za obrazem miedzy wykryciami
+        self.ruch = tekst.RuchKamery()
         if argumenty.atrapy == "blad":
             raise twarze.BrakDetektora("brak modelu")
         if argumenty.atrapy:
@@ -116,10 +122,15 @@ class Twarze:
     # klatka -> lista wiadomosci WYNIK (dla twarzy zawsze jedna, od razu)
     def przetworz(self, polaczenie, miejsce, nr):
         start = time.perf_counter()
-        klatka = cv2.cvtColor(polaczenie.klatka_yuv(miejsce), cv2.COLOR_YUV2BGR_I420)
+        yuv = polaczenie.klatka_yuv(miejsce)
+        dx, dy, _ = self.ruch.zmierz(yuv[:self.rozmiar[1]])
+        # obraz BGR tylko w klatkach z wykrywaniem (w pozostalych tracker tylko przesuwa ramki)
+        klatka = None
+        if not hasattr(self.silnik, "czy_wykrywanie") or self.silnik.czy_wykrywanie(self.strumien):
+            klatka = cv2.cvtColor(yuv, cv2.COLOR_YUV2BGR_I420)
         ramki = []
         for twarz in self.silnik.process_frame(klatka, self.wektor, stream_id=self.strumien, fps=self.fps,
-                                               apply_blur=False):
+                                               apply_blur=False, przesuniecie=(dx, dy), rozmiar=self.rozmiar):
             if not twarz["censor"]:
                 continue
             self.rozmazane_tory.add(twarz["track_id"])
@@ -155,21 +166,27 @@ class Tekst:
                 pusta, _ = tekst.kopia_do_tekstu(pusta)
             detektor.znajdz(pusta)
             log.info("Detektor tekstu gotowy w %.1f s", time.time() - start)
-        self.w_tle = tekst.TekstWTle(detektor)
+        self.w_tle = tekst.TekstWTle(detektor, rozmiar=(szerokosc, wysokosc))
+        self.ruch = tekst.RuchKamery()
+        self.wysokosc = wysokosc
         self.miejsca = {}  # nr klatki -> miejsce w pamieci (klatka czeka na ramki z nastepnych wykryc)
 
     # klatki wracaja z opoznieniem (kilka klatek), wiec jedna klatka moze dac kilka wynikow albo zaden
     def przetworz(self, polaczenie, miejsce, nr):
         start = time.perf_counter()
         self.miejsca[nr] = miejsce
+        yuv = polaczenie.klatka_yuv(miejsce)
+        # ruch obrazu mierzymy na kazdej klatce (sama jasnosc Y, bez zamiany na BGR), zeby ramki z wykryc
+        # szly za napisem przy szybkim ruchu kamery
+        dx, dy, _ = self.ruch.zmierz(yuv[:self.wysokosc])
         oryginal = None
         skala = 1.0
         # tekst szukamy co kilka klatek, tylko te zamieniamy na BGR
         if nr % self.tekst.CO_ILE_KLATEK == 0:
-            oryginal = cv2.cvtColor(polaczenie.klatka_yuv(miejsce), cv2.COLOR_YUV2BGR_I420)
+            oryginal = cv2.cvtColor(yuv, cv2.COLOR_YUV2BGR_I420)
             if max(oryginal.shape[:2]) > self.tekst.MAKS_BOK:
                 oryginal, skala = self.tekst.kopia_do_tekstu(oryginal)
-        gotowe = self.w_tle.dodaj(nr, None, oryginal, skala)
+        gotowe = self.w_tle.dodaj(nr, None, oryginal, skala, przesuniecie=(dx, dy))
         czas = int((time.perf_counter() - start) * 1e6)
         return self.wyniki(gotowe, czas)
 
