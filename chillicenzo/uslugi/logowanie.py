@@ -3,7 +3,6 @@
 #
 # zasady:
 # - zly login, haslo i kod daja ten sam komunikat (nie zdradzamy, ktore konto istnieje)
-# - 5 nieudanych prob -> konto zablokowane na 15 min (licznik jest w pliku, przezywa restart programu)
 # - kod TOTP dziala w oknie +-30 s i tylko raz; kod zapasowy tylko raz
 # - w logach login i wynik, nigdy haslo ani kod
 
@@ -21,8 +20,6 @@ from chillicenzo.kontrakty import (
 )
 from chillicenzo.uslugi import totp
 
-MAKS_PROB = 5
-CZAS_BLOKADY_S = 15 * 60
 MIN_DLUGOSC_HASLA = 12
 ILE_KODOW_ZAPASOWYCH = 10
 # ile czasu jest na dokonczenie konfiguracji konta po zalogowaniu haslem
@@ -91,7 +88,6 @@ def _nowe_konto(login, rola, haslo, teraz):
         "id": uuid.uuid4().hex, "login": login, "rola": rola,
         "haslo": uzytkownicy.skrot_hasla(haslo),
         "totp_sekret": None, "totp_ostatni_krok": -1, "kody_zapasowe": [],
-        "nieudane_proby": 0, "zablokowane_do": 0,
         "wymaga_zmiany_hasla": True, "aktywne": True, "utworzono": teraz, "ostatnie_logowanie": None,
     }
 
@@ -108,13 +104,8 @@ def _aktywni_admini(konta):
     return [k for k in konta if k["rola"] == ROLA_ADMIN and k.get("aktywne", True)]
 
 
-def opis_blokady(sekundy):
-    minuty = max(1, round(sekundy / 60))
-    return f"Konto jest czasowo zablokowane po zbyt wielu nieudanych próbach. Spróbuj za {minuty} min."
-
-
 class Uwierzytelnianie(Interfejs):
-    # zegar podmieniamy w testach (blokada, kody TOTP)
+    # zegar podmieniamy w testach (kody TOTP, bilety)
     def __init__(self, folder=FOLDER_MAGAZYNU, zegar=time.time):
         self.folder = folder
         self.zegar = zegar
@@ -140,18 +131,12 @@ class Uwierzytelnianie(Interfejs):
                 log.warning("Logowanie: nieudane (nieznany login)")
                 raise BladLogowania(ZLE_DANE)
 
-            if konto.get("zablokowane_do", 0) > teraz:
-                log.warning("Logowanie: konto %s zablokowane", konto["login"])
-                raise BladLogowania(opis_blokady(konto["zablokowane_do"] - teraz))
-
             dobre = uzytkownicy.sprawdz_haslo(haslo, konto["haslo"])
             if dobre and konto.get("totp_sekret"):
                 dobre = self._sprawdz_drugi_skladnik(konto, kod_2fa, teraz)
             if not dobre:
-                self._nieudana_proba(konto, teraz)
-                uzytkownicy.zapisz(konta, self.folder)
-                if konto["zablokowane_do"] > teraz:
-                    raise BladLogowania(opis_blokady(CZAS_BLOKADY_S))
+                log.warning("Logowanie: nieudane dla %s", konto["login"])
+                uzytkownicy.zapisz(konta, self.folder)  # zuzyty kod zostaje zuzyty
                 raise BladLogowania(ZLE_DANE)
 
             if not konto.get("aktywne", True):
@@ -159,7 +144,6 @@ class Uwierzytelnianie(Interfejs):
                 log.warning("Logowanie: konto %s wylaczone", konto["login"])
                 raise BladLogowania("Konto jest wyłączone. Skontaktuj się z administratorem.")
 
-            konto["nieudane_proby"] = 0
             zmiana_hasla = bool(konto.get("wymaga_zmiany_hasla"))
             ustaw_2fa = not konto.get("totp_sekret")
             if not zmiana_hasla and not ustaw_2fa:
@@ -189,14 +173,6 @@ class Uwierzytelnianie(Interfejs):
                              len(konto["kody_zapasowe"]))
                     return True
         return False
-
-    def _nieudana_proba(self, konto, teraz):
-        konto["nieudane_proby"] = konto.get("nieudane_proby", 0) + 1
-        log.warning("Logowanie: nieudane dla %s (%d z %d)", konto["login"], konto["nieudane_proby"], MAKS_PROB)
-        if konto["nieudane_proby"] >= MAKS_PROB:
-            konto["zablokowane_do"] = teraz + CZAS_BLOKADY_S
-            konto["nieudane_proby"] = 0
-            log.warning("Logowanie: konto %s zablokowane na %d min", konto["login"], CZAS_BLOKADY_S // 60)
 
     # parowanie aplikacji: kod z aplikacji dla nowego sekretu potwierdza, ze aplikacja liczy dobrze
     def _sparuj(self, konto, sekret, kod, teraz):
@@ -315,10 +291,9 @@ class Uwierzytelnianie(Interfejs):
 
     def lista_kont(self):
         konta = uzytkownicy.wczytaj(self.folder)
-        teraz = self.zegar()
         return [{
             "login": k["login"], "rola": k["rola"], "aktywne": k.get("aktywne", True),
-            "2fa": bool(k.get("totp_sekret")), "zablokowane": k.get("zablokowane_do", 0) > teraz,
+            "2fa": bool(k.get("totp_sekret")),
             "kody_zapasowe": len(k.get("kody_zapasowe", [])),
             "wymaga_zmiany_hasla": bool(k.get("wymaga_zmiany_hasla")),
             "ostatnie_logowanie": k.get("ostatnie_logowanie"),
@@ -378,13 +353,6 @@ class Uwierzytelnianie(Interfejs):
         self._zmien_konto(wykonujacy, login, zmiana)
         log.info("Konta: %s zresetowal haslo konta %s", wykonujacy.login, login)
         return haslo
-
-    def odblokuj(self, wykonujacy, login):
-        def zmiana(konta, konto):
-            konto["zablokowane_do"] = 0
-            konto["nieudane_proby"] = 0
-        self._zmien_konto(wykonujacy, login, zmiana)
-        log.info("Konta: %s odblokowal konto %s", wykonujacy.login, login)
 
     def ustaw_aktywne(self, wykonujacy, login, aktywne):
         def zmiana(konta, konto):
