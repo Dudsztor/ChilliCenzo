@@ -41,7 +41,7 @@ def test_zle_rozszerzenie(tmp_path):
 # film dluzszy niz 30 minut (udajemy odczyt, zeby nie robic dlugiego filmu)
 def test_za_dlugi_film(monkeypatch, tmp_path):
     def udawany_odczyt(sciezka):
-        return {"kodek": "h264", "szerokosc": 1920, "wysokosc": 1080, "dlugosc": 1800.5}
+        return {"kodek": "h264", "szerokosc": 1920, "wysokosc": 1080, "dlugosc": 1800.6}
     monkeypatch.setattr(magazyn, "odczytaj_film", udawany_odczyt)
 
     with pytest.raises(BladFilmu, match="30 minut"):

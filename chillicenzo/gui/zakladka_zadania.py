@@ -9,8 +9,14 @@ from PySide6.QtWidgets import (
 )
 
 from chillicenzo.dane import magazyn
-from chillicenzo.kontrakty import STATUS_OCZEKUJE, STATUS_PRZETWARZANIE, STATUS_ZAAKCEPTOWANY
+from chillicenzo.gui.dostepnosc import oglos, potwierdz, ustaw_tabele
+from chillicenzo.kontrakty import (
+    OPIS_LIMITU_DLUGOSCI, STATUS_OCZEKUJE, STATUS_PRZETWARZANIE, STATUS_ZAAKCEPTOWANY,
+)
 from chillicenzo.potoki.ffmpeg import BladFilmu
+
+# wymagania dla wgrywanego filmu: widoczne, zanim ktos wybierze plik (WCAG 3.3.2)
+WYMAGANIA_FILMU = f"Film MP4 lub MOV (H.264 albo H.265), {OPIS_LIMITU_DLUGOSCI}."
 
 # naglowki kolumn w tabeli
 KOLUMNY = ["Nazwa", "Status", "Długość", "Rozdzielczość", "Kodek", "Dodano"]
@@ -38,14 +44,16 @@ class ZakladkaZadania(QWidget):
         super().__init__()
         self.filmy = []
         self.watek = None  # watek wgrywania, None = nic sie nie wgrywa
+        self.moze_wgrywac = moze_wgrywac
+        self.blad_ostatniego = False  # czy ostatnie wgrywanie skonczylo sie bledem (do ogloszenia)
 
         # przyciski
-        self.przycisk_wgraj = QPushButton("Wgraj film")
+        self.przycisk_wgraj = QPushButton("&Wgraj film")
         self.przycisk_wgraj.clicked.connect(self.wgraj)  # po kliknieciu odpala sie wgraj()
-        self.przycisk_usun = QPushButton("Usuń zaznaczony")
+        self.przycisk_usun = QPushButton("&Usuń zaznaczony")
         self.przycisk_usun.clicked.connect(self.usun)
         # pobrac mozna tylko zaakceptowany film (WF-14)
-        self.przycisk_zapisz = QPushButton("Zapisz wynik…")
+        self.przycisk_zapisz = QPushButton("&Zapisz wynik…")
         self.przycisk_zapisz.clicked.connect(self.zapisz_wynik)
 
         # pasek postepu, widoczny tylko podczas wgrywania
@@ -61,9 +69,9 @@ class ZakladkaZadania(QWidget):
         self.tabela = QTableWidget(0, len(KOLUMNY))  # 0 wierszy na start
         self.tabela.setHorizontalHeaderLabels(KOLUMNY)
         self.tabela.setAccessibleName("Lista zadań")
-        self.tabela.setSelectionBehavior(QTableWidget.SelectRows)  # klikniecie zaznacza caly wiersz
-        self.tabela.setSelectionMode(QTableWidget.SingleSelection)  # mozna zaznaczyc tylko jeden film
-        self.tabela.setEditTriggers(QTableWidget.NoEditTriggers)  # zeby nie dalo sie edytowac komorek
+        self.tabela.setAccessibleDescription("Enter: zapisz zaakceptowany wynik, Delete: usuń film")
+        # caly wiersz, jeden film, bez edycji komorek; Tab wychodzi z tabeli, Enter = zapisz wynik, Delete = usun
+        ustaw_tabele(self.tabela, enter=self.zapisz_wynik, delete=self.usun)
         self.tabela.horizontalHeader().setStretchLastSection(True)  # ostatnia kolumna do konca okna
 
         # przyciski i pasek obok siebie
@@ -75,16 +83,24 @@ class ZakladkaZadania(QWidget):
         przyciski.addWidget(self.pasek)
         przyciski.addStretch()  # dosuwa przyciski do lewej
 
+        self.napis_wymagan = QLabel(WYMAGANIA_FILMU)
+        # przycisk "Wgraj film" ma w opisie dostepnym te same wymagania (czytnik ekranu przeczyta je przy fokusie)
+        self.przycisk_wgraj.setAccessibleDescription(WYMAGANIA_FILMU)
+
         # rola bez prawa wgrywania nie widzi przyciskow
         if not moze_wgrywac:
             self.przycisk_wgraj.hide()
             self.przycisk_usun.hide()
+            self.napis_wymagan.hide()
 
-        # przyciski na gorze, tabela pod nimi
+        # przyciski na gorze, pod nimi wymagania i tabela
         uklad = QVBoxLayout(self)
         uklad.addLayout(przyciski)
+        uklad.addWidget(self.napis_wymagan)
         uklad.addWidget(self.tabela)
 
+        # po przejsciu na zakladke z klawiatury fokus tutaj
+        self.pierwsze_pole = self.przycisk_wgraj if moze_wgrywac else self.tabela
         self.odswiez_tabele()
 
     # czy wlasnie trwa wgrywanie (okno glowne pyta o to przy zamykaniu)
@@ -124,7 +140,7 @@ class ZakladkaZadania(QWidget):
     def wgraj(self):
         # okienko wyboru pliku, pokazuje tylko mp4 i mov
         sciezka, _ = QFileDialog.getOpenFileName(
-            self, "Wybierz film", "", "Filmy (*.mp4 *.mov)"
+            self, f"Wybierz film ({OPIS_LIMITU_DLUGOSCI})", "", "Filmy MP4 i MOV (*.mp4 *.mov)"
         )
 
         # uzytkownik kliknal anuluj
@@ -137,6 +153,8 @@ class ZakladkaZadania(QWidget):
         self.napis_wgrywania.setText("Wgrywanie filmu…")
         self.napis_wgrywania.show()
         self.pasek.show()
+        self.blad_ostatniego = False
+        oglos(self.napis_wgrywania, "Wgrywanie filmu, proszę czekać.")
 
         # odpalamy watek, a jak skonczy (z bledem albo bez) to wywola koniec_wgrywania
         self.watek = WatekWgrywania(sciezka)
@@ -146,6 +164,7 @@ class ZakladkaZadania(QWidget):
 
     # watek zglosil blad
     def blad_wgrywania(self, tekst):
+        self.blad_ostatniego = True
         QMessageBox.warning(self, "Nie można wgrać filmu", tekst)
 
     # watek skonczyl prace
@@ -156,13 +175,16 @@ class ZakladkaZadania(QWidget):
         self.przycisk_wgraj.setEnabled(True)
         self.przycisk_usun.setEnabled(True)
         self.odswiez_tabele()
+        if not self.blad_ostatniego:
+            oglos(self.tabela, "Film wgrany. Jest na liście zadań.")
+        self.przycisk_wgraj.setFocus()
 
     # usuwanie filmu
     def usun(self):
         zaznaczone = self.tabela.selectionModel().selectedRows()
 
-        # pusta lista znaczy ze nic nie jest zaznaczone
-        if not zaznaczone:
+        # pusta lista znaczy ze nic nie jest zaznaczone (Delete na tabeli dziala tylko dla roli z wgrywaniem)
+        if not zaznaczone or not self.moze_wgrywac:
             return
 
         film = self.filmy[zaznaczone[0].row()]
@@ -173,16 +195,15 @@ class ZakladkaZadania(QWidget):
             return
 
         # pytamy czy na pewno usunac
-        odpowiedz = QMessageBox.question(
-            self, "Usunąć film?", f"Czy na pewno usunąć „{film['nazwa']}”?"
-        )
-        if odpowiedz != QMessageBox.Yes:
+        if not potwierdz(self, "Usunąć film?", f"Czy na pewno usunąć „{film['nazwa']}”?"):
             return
 
         try:
             magazyn.usun_film(film["plik"])
         except magazyn.BladMagazynu as blad:
             QMessageBox.warning(self, "Nie można usunąć filmu", str(blad))
+        else:
+            oglos(self.tabela, f"Usunięto „{film['nazwa']}”.")
 
         self.odswiez_tabele()
 

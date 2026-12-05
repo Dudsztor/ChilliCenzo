@@ -48,7 +48,7 @@ def pusty_magazyn(monkeypatch):
 def test_zakladki_dla_roli():
     assert zakladki_dla_roli(ROLA_ADMIN) == [
         "Zadania", "Nowe zadanie", "Na żywo", "Do akceptacji", "Zaakceptowane", "Archiwum", "Reporterzy", "Statystyki",
-        "Ustawienia i retencja",
+        "Ustawienia i retencja", "Użytkownicy",
     ]
     assert zakladki_dla_roli(ROLA_ARCHIWUM) == ["Archiwum"]
     assert zakladki_dla_roli("NIEZNANA") == []
@@ -220,12 +220,17 @@ def test_puste_pola(app):
     assert "6-cyfrowy" in okno.etykieta_bledu.text()
 
 
-# w pole kodu nie da sie wpisac liter
-def test_kod_tylko_cyfry(app):
+# w pole kodu: cyfry albo kod zapasowy (litery, cyfry, kreska), innych znakow nie da sie wpisac
+def test_pole_kodu(app):
     okno = OknoLogowania(AtrapaUwierzytelniania())
-    okno.pole_kod.setFocus()
-    okno.pole_kod.insert("12ab34")
-    assert okno.pole_kod.text().isdigit() or okno.pole_kod.text() == ""
+    okno.pole_kod.insert("AB2C-D3EF")
+    assert okno.pole_kod.text() == "AB2C-D3EF"
+    okno.pole_kod.clear()
+    okno.pole_kod.insert("12 #4")
+    assert " " not in okno.pole_kod.text() and "#" not in okno.pole_kod.text()
+    # zla postac kodu: blad bez pytania uwierzytelniania
+    zaloguj(okno, "admin", "haslo", "1234")
+    assert "XXXX-XXXX" in okno.etykieta_bledu.text()
 
 
 # ---------- wgrywanie w watku ----------

@@ -24,6 +24,7 @@ import time
 import uuid
 from pathlib import Path
 
+from chillicenzo.kontrakty import MAKS_DLUGOSC_FILMU_S, TOLERANCJA_DLUGOSCI_S
 from chillicenzo.logi import ukryj_haslo
 from chillicenzo.potoki import ffmpeg
 
@@ -226,6 +227,20 @@ def czy_zmniejszyc_w_producencie(szer, wys, docelowa):
     return abs(szer_doc / wys_doc - szer / wys) < 0.01
 
 
+# do ilu sekund przycinamy wynik (None = bez przycinania)
+# film z pliku: nigdy dluzej niz limit wgrywania (30 min), nawet jak metadane pliku podaja krotszy czas,
+#   a plik ma naprawde wiecej (spreparowany albo uszkodzony kontener) - przycina juz nadajnik w producencie
+# z osobnym MP3: dodatkowo do dlugosci obrazu (MP3 bywa dluzsze od filmu)
+# strumien RTSP: bez limitu (to nie jest wgrywany film)
+def dlugosc_wyniku(dlugosc_filmu, z_pliku, sciezka_dzwieku=None):
+    if not z_pliku:
+        return dlugosc_filmu if (sciezka_dzwieku is not None and dlugosc_filmu is not None) else None
+    limit = MAKS_DLUGOSC_FILMU_S + TOLERANCJA_DLUGOSCI_S
+    if sciezka_dzwieku is not None and dlugosc_filmu is not None:
+        return min(dlugosc_filmu, limit)
+    return limit
+
+
 # ---------- caly film ----------
 
 # to samo co dawniej przetworz_film, tylko przez brokera
@@ -267,8 +282,10 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
         szer, wys = ustawienia.rozdzielczosc_wyjscia
         skaluj_w_koderze = False
     fps = min(fps_raw, MAKS_FPS)
-    dlugosc = dlugosc_filmu if (sciezka_dzwieku is not None and dlugosc_filmu is not None) else None
+    dlugosc = dlugosc_wyniku(dlugosc_filmu, rtsp_url is None, sciezka_dzwieku)
     zrodlo_dzwieku = sciezka_dzwieku if sciezka_dzwieku is not None else zrodlo_info
+    if dlugosc_filmu is not None and dlugosc is not None:
+        dlugosc_filmu = min(dlugosc_filmu, dlugosc)
     wszystkie_klatki = max(1, int(dlugosc_filmu * fps)) if dlugosc_filmu is not None else None
     # mowa tylko, jak jest co rozpoznawac
     if czy_ma_dzwiek is None or sciezka_dzwieku is not None:
@@ -438,11 +455,11 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
             if czas_rtsp is not None:
                 producent += ["--dlugosc", f"{czas_rtsp:.3f}"]
         else:
-            producent += ["--film", str(wejscie), "--obrot", str(obrot)]
+            producent += ["--film", str(wejscie), "--obrot", str(obrot), "--dlugosc", f"{dlugosc:.3f}"]
             if na_zywo:
                 producent += ["--tempo-rzeczywiste", "1"]
             if sciezka_dzwieku is not None:
-                producent += ["--dzwiek", str(sciezka_dzwieku), "--dlugosc", f"{dlugosc:.3f}"]
+                producent += ["--dzwiek", str(sciezka_dzwieku)]
         procesy.uruchom("producent", producent)
 
         # --- czekamy na koniec, pokazujac postep ---

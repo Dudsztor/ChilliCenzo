@@ -4,6 +4,7 @@
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QListWidget, QMessageBox, QPushButton, QVBoxLayout, QWidget
 
 from chillicenzo.dane import magazyn
+from chillicenzo.gui.dostepnosc import oglos, potwierdz, ustaw_liste
 from chillicenzo.gui.odtwarzacz import Odtwarzacz
 from chillicenzo.kontrakty import STATUS_DO_AKCEPTACJI
 from chillicenzo.uslugi import zadania
@@ -34,10 +35,13 @@ class ZakladkaDoAkceptacji(QWidget):
         self.lista = QListWidget()
         self.lista.setAccessibleName("Filmy do akceptacji")
         self.lista.currentRowChanged.connect(self.wybierz_film)
+        self.lista.setAccessibleDescription("Enter: odtwórz wybrany film")
         self.napis_pusto = QLabel("Brak filmów do akceptacji.")
 
         lewa = QVBoxLayout()
-        lewa.addWidget(QLabel("Filmy do akceptacji:"))
+        napis_listy = QLabel("&Filmy do akceptacji:")
+        napis_listy.setBuddy(self.lista)
+        lewa.addWidget(napis_listy)
         lewa.addWidget(self.lista)
         lewa.addWidget(self.napis_pusto)
 
@@ -64,6 +68,9 @@ class ZakladkaDoAkceptacji(QWidget):
         uklad.addLayout(lewa, 1)
         uklad.addLayout(prawa, 3)
 
+        # lista -> odtwarzacz -> Odrzuc / Akceptuj; Enter na liscie = odtworz
+        ustaw_liste(self.lista, enter=lambda: self.odtwarzacz.odtworz_z_listy())
+        self.pierwsze_pole = self.lista
         self.odswiez()
 
     # wczytanie listy na nowo (np. po przejsciu na zakladke)
@@ -130,14 +137,16 @@ class ZakladkaDoAkceptacji(QWidget):
             zadania.zdecyduj(film, zaakceptowany, self.uzytkownik.login)
         except magazyn.BladMagazynu as blad:
             QMessageBox.warning(self, "Nie można zapisać decyzji", str(blad))
+        else:
+            oglos(self.lista, f"„{film['nazwa']}” {'zaakceptowany' if zaakceptowany else 'odrzucony'}.")
         self.odswiez()
+        # fokus wraca na liste (nastepny film), a jak lista pusta, nie zostaje na wylaczonym przycisku
+        self.lista.setFocus()
 
     def akceptuj(self):
         self.zdecyduj(True)
 
     def odrzuc(self):
-        odpowiedz = QMessageBox.question(
-            self, "Odrzucić film?", "Film wróci do listy w „Nowe zadanie”, żeby przetworzyć go jeszcze raz."
-        )
-        if odpowiedz == QMessageBox.Yes:
+        if potwierdz(self, "Odrzucić film?",
+                     "Film wróci do listy w „Nowe zadanie”, żeby przetworzyć go jeszcze raz."):
             self.zdecyduj(False)

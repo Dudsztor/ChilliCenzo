@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
 
 from chillicenzo.dane import reporterzy
 from chillicenzo.dane.magazyn import BladMagazynu
+from chillicenzo.gui.dostepnosc import oglos, potwierdz, ustaw_liste
 from chillicenzo.kontrakty import MAKS_ZDJEC_REPORTERA
 
 
@@ -30,7 +31,11 @@ class ZakladkaReporterzy(QWidget):
         # --- lista ---
         self.lista = QListWidget()
         self.lista.setAccessibleName("Lista reporterów")
-        przycisk_usun = QPushButton("Usuń zaznaczonego")
+        self.lista.setAccessibleDescription("Delete: usuń zaznaczonego reportera")
+        ustaw_liste(self.lista, delete=self.usun)
+        napis_listy = QLabel("&Lista reporterów:")
+        napis_listy.setBuddy(self.lista)
+        przycisk_usun = QPushButton("&Usuń zaznaczonego")
         przycisk_usun.clicked.connect(self.usun)
 
         # --- dodawanie ---
@@ -38,13 +43,14 @@ class ZakladkaReporterzy(QWidget):
         self.pole_nazwa.setAccessibleName("Nazwa reportera")
         self.napis_plikow = QLabel("brak")
         self.napis_plikow.setWordWrap(True)
-        przycisk_pliki = QPushButton("Wybierz…")
+        self.napis_plikow.setAccessibleName("Wybrane zdjęcia")
+        przycisk_pliki = QPushButton("Wy&bierz zdjęcia…")
         przycisk_pliki.setAccessibleName(f"Wybierz od 1 do {MAKS_ZDJEC_REPORTERA} zdjęć reportera")
         przycisk_pliki.clicked.connect(self.wybierz_pliki)
         wiersz_plikow = QHBoxLayout()
         wiersz_plikow.addWidget(self.napis_plikow, 1)
         wiersz_plikow.addWidget(przycisk_pliki)
-        przycisk_dodaj = QPushButton("Dodaj reportera")
+        przycisk_dodaj = QPushButton("&Dodaj reportera")
         przycisk_dodaj.clicked.connect(self.dodaj)
 
         formularz = QFormLayout()
@@ -56,10 +62,12 @@ class ZakladkaReporterzy(QWidget):
 
         uklad = QVBoxLayout(self)
         uklad.addWidget(QLabel("Twarze tych osób nie są rozmazywane, jeśli wybierzesz je w nowym zadaniu."))
+        uklad.addWidget(napis_listy)
         uklad.addWidget(self.lista)
         uklad.addWidget(przycisk_usun)
         uklad.addWidget(grupa)
 
+        self.pierwsze_pole = self.lista
         self.odswiez()
 
     # wczytanie listy na nowo
@@ -80,13 +88,16 @@ class ZakladkaReporterzy(QWidget):
             return
         self.pliki = sciezki
         self.napis_plikow.setText(", ".join(Path(sciezka).name for sciezka in sciezki))
+        oglos(self.napis_plikow, f"Wybrano zdjęć: {len(sciezki)}.")
 
     def dodaj(self):
         try:
             reporterzy.dodaj_reportera(self.pole_nazwa.text(), self.pliki)
         except BladMagazynu as blad:
             QMessageBox.warning(self, "Nie można dodać reportera", str(blad))
+            self.pole_nazwa.setFocus()
             return
+        oglos(self.lista, f"Dodano reportera „{self.pole_nazwa.text().strip()}”.")
 
         # czyscimy formularz
         self.pole_nazwa.clear()
@@ -99,10 +110,9 @@ class ZakladkaReporterzy(QWidget):
         if wiersz < 0:
             return
         reporter = self.lista_reporterow[wiersz]
-        odpowiedz = QMessageBox.question(
-            self, "Usunąć reportera?", f"Czy na pewno usunąć „{reporter['nazwa']}” razem z jego zdjęciami?"
-        )
-        if odpowiedz != QMessageBox.Yes:
+        if not potwierdz(self, "Usunąć reportera?",
+                         f"Czy na pewno usunąć „{reporter['nazwa']}” razem z jego zdjęciami?"):
             return
         reporterzy.usun_reportera(reporter["id"])
         self.odswiez()
+        oglos(self.lista, f"Usunięto reportera „{reporter['nazwa']}”.")

@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
 )
 
 from chillicenzo.dane import magazyn, reporterzy
+from chillicenzo.gui.dostepnosc import oglos
 from chillicenzo.kontrakty import STATUS_OCZEKUJE, STATUS_ODRZUCONY, UstawieniaZadania
 from chillicenzo.uslugi import zadania
 
@@ -80,9 +81,9 @@ class ZakladkaNoweZadanie(QWidget):
         przycisk_mp3 = QPushButton("Wybierz MP3…")
         przycisk_mp3.setAccessibleName("Wybierz plik MP3 z dysku")
         przycisk_mp3.clicked.connect(self.wybierz_mp3)
-        przycisk_bez_mp3 = QPushButton("Bez MP3")
+        przycisk_bez_mp3 = QPushButton("&Bez MP3")
         przycisk_bez_mp3.setAccessibleName("Dźwięk z filmu, bez osobnego MP3")
-        przycisk_bez_mp3.clicked.connect(self.pole_mp3.clear)
+        przycisk_bez_mp3.clicked.connect(self.bez_mp3)
         wiersz_mp3 = QHBoxLayout()
         wiersz_mp3.addWidget(QLabel("Dźwięk &MP3:"))
         wiersz_mp3.addWidget(self.pole_mp3, 1)
@@ -118,7 +119,7 @@ class ZakladkaNoweZadanie(QWidget):
         wiersz_opcji.addStretch()
         uklad_opcji = QFormLayout()
         uklad_opcji.addRow(wiersz_opcji)
-        uklad_opcji.addRow("Przesunięcie głosu (półtony):", self.pole_poltony)
+        uklad_opcji.addRow("&Przesunięcie głosu (półtony):", self.pole_poltony)
         uklad_opcji.addRow(QLabel("Głos zmieniamy wszystkim osobom, a dane osobowe w mowie są wyciszane."))
         grupa_opcji = QGroupBox("Co anonimizować?")
         grupa_opcji.setLayout(uklad_opcji)
@@ -142,9 +143,10 @@ class ZakladkaNoweZadanie(QWidget):
         self.pole_rozdzielczosc.setAccessibleName("Rozdzielczość wyniku")
 
         # --- przyciski i postep ---
-        self.przycisk_anuluj = QPushButton("Anuluj")
+        self.przycisk_anuluj = QPushButton("&Anuluj")
+        self.przycisk_anuluj.setAccessibleDescription("Czyści formularz")
         self.przycisk_anuluj.clicked.connect(self.wyczysc)
-        self.przycisk_start = QPushButton("Start")
+        self.przycisk_start = QPushButton("&Start")
         self.przycisk_start.clicked.connect(self.start)
         self.pasek = QProgressBar()
         self.pasek.setRange(0, 100)
@@ -152,6 +154,8 @@ class ZakladkaNoweZadanie(QWidget):
         self.pasek.hide()
         self.napis_stanu = QLabel("")
         self.napis_stanu.setWordWrap(True)
+        self.napis_stanu.setAccessibleName("Stan przetwarzania")
+        self.ostatnio_ogloszone = -1  # procent ostatnio ogloszony czytnikowi ekranu (co 10%)
 
         przyciski = QHBoxLayout()
         przyciski.addWidget(self.przycisk_anuluj)
@@ -172,6 +176,7 @@ class ZakladkaNoweZadanie(QWidget):
         uklad.addWidget(self.napis_stanu)
         uklad.addStretch()
 
+        self.pierwsze_pole = self.pole_film
         self.odswiez()
 
     # wczytanie na nowo listy wgranych filmow i reporterow (np. po przejsciu na zakladke)
@@ -217,6 +222,11 @@ class ZakladkaNoweZadanie(QWidget):
         sciezka, _ = QFileDialog.getOpenFileName(self, "Wybierz dźwięk", "", "Dźwięk MP3 (*.mp3)")
         if sciezka:
             self.pole_mp3.setText(sciezka)
+            oglos(self.pole_mp3, f"Wybrano dźwięk {Path(sciezka).name}.")
+
+    def bez_mp3(self):
+        self.pole_mp3.clear()
+        oglos(self.pole_mp3, "Dźwięk z filmu, bez osobnego MP3.")
 
     # pliki wybranego reportera, pusta lista = bez reportera
     def pliki_reportera(self):
@@ -247,6 +257,7 @@ class ZakladkaNoweZadanie(QWidget):
         # film bierzemy tylko z listy wgranych
         if not self.filmy:
             QMessageBox.warning(self, "Brak filmu", "Najpierw wgraj film w zakładce „Zadania”.")
+            self.pole_film.setFocus()
             return
         film = self.filmy[self.pole_film.currentIndex()]
 
@@ -254,6 +265,8 @@ class ZakladkaNoweZadanie(QWidget):
         bledy = ustawienia.bledy()
         if bledy:
             QMessageBox.warning(self, "Popraw ustawienia", "\n".join(bledy))
+            # fokus na pierwsze pole do poprawy (jedyny mozliwy blad z formularza: nic nie zaznaczone)
+            self.pole_twarze.setFocus()
             return
 
         # na czas przetwarzania blokujemy przyciski
@@ -262,6 +275,10 @@ class ZakladkaNoweZadanie(QWidget):
         self.pasek.setValue(0)
         self.pasek.show()
         self.napis_stanu.setText("Przygotowanie filmu…")
+        self.ostatnio_ogloszone = -1
+        oglos(self.napis_stanu, "Przetwarzanie rozpoczęte. Postęp będzie ogłaszany co 10 procent.")
+        # Start i Anuluj sa teraz wylaczone, wiec fokus na pierwsze pole, a nie "w nigdzie"
+        self.pole_film.setFocus()
 
         self.watek = WatekZadania(film, ustawienia, self.pole_mp3.text() or None)
         self.watek.postep.connect(self.pokaz_postep)
@@ -276,9 +293,13 @@ class ZakladkaNoweZadanie(QWidget):
             self.zadania_zmienione.emit()
         self.pasek.setValue(procent)
         self.napis_stanu.setText(f"Przetwarzanie: {procent}%")
+        if procent // 10 > self.ostatnio_ogloszone // 10 and 0 < procent < 100:
+            self.ostatnio_ogloszone = procent
+            oglos(self.napis_stanu, f"Przetwarzanie: {procent} procent.")
 
     def blad_zadania(self, tekst):
         self.napis_stanu.setText("Błąd: " + tekst)
+        oglos(self.napis_stanu, "Błąd: " + tekst, pilne=True)
         QMessageBox.warning(self, "Nie udało się przetworzyć filmu", tekst)
 
     def zadanie_gotowe(self, film):
@@ -288,6 +309,7 @@ class ZakladkaNoweZadanie(QWidget):
             f"Gotowe: „{film['nazwa']}” czeka w zakładce „Do akceptacji”. "
             f"Rozmazane twarze: {film.get('twarze', 0)}, wyciszenia: {film.get('wyciszenia', 0)}."
         )
+        oglos(self.napis_stanu, self.napis_stanu.text())
 
     def koniec_watku(self):
         self.watek = None

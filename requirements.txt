@@ -2,3 +2,4 @@
 PySide6>=6.6
 numpy>=1.26
 cryptography>=42  # AES-256-GCM do szyfrowania magazynu
+qrcode>=7.4  # kod QR do sparowania aplikacji 2FA (bez Pillow, rysujemy sami)

@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QThread, QTimer, Signal
-from PySide6.QtGui import QAccessible, QAccessibleAnnouncementEvent, QGuiApplication
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
     QLabel, QLineEdit, QMessageBox, QPushButton, QRadioButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from chillicenzo.dane import magazyn, reporterzy
+from chillicenzo.gui.dostepnosc import oglos, potwierdz, ustaw_tabele
 from chillicenzo.gui.zakladka_nowe_zadanie import ROZDZIELCZOSCI
 from chillicenzo.kontrakty import (
     STATUS_NA_ZYWO, STATUS_OCZEKUJE, STATUSY_FILMU_DO_STRUMIENIA, UstawieniaStrumienia, UstawieniaZadania,
@@ -217,14 +218,13 @@ class ZakladkaNaZywo(QWidget):
         self.tabela = QTableWidget(0, len(KOLUMNY))
         self.tabela.setHorizontalHeaderLabels(KOLUMNY)
         self.tabela.setAccessibleName("Historia strumieni na żywo")
-        self.tabela.setSelectionBehavior(QTableWidget.SelectRows)
-        self.tabela.setSelectionMode(QTableWidget.SingleSelection)
-        self.tabela.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.tabela.setAccessibleDescription("Enter: zapisz wynik, Delete: usuń wpis")
         self.tabela.horizontalHeader().setStretchLastSection(True)
         self.przycisk_zapisz = QPushButton("Zapisz &wynik…")
         self.przycisk_zapisz.clicked.connect(self.zapisz_wynik)
         self.przycisk_usun = QPushButton("Usuń wpis z wy&nikiem")
         self.przycisk_usun.clicked.connect(self.usun)
+        ustaw_tabele(self.tabela, enter=self.zapisz_wynik, delete=self.usun)
         przyciski_historii = QHBoxLayout()
         przyciski_historii.addWidget(self.przycisk_zapisz)
         przyciski_historii.addWidget(self.przycisk_usun)
@@ -246,6 +246,7 @@ class ZakladkaNaZywo(QWidget):
         self.zegar = QTimer(self)
         self.zegar.timeout.connect(self.pokaz_czas)
 
+        self.pierwsze_pole = self.wybor_rtsp
         self.zmiana_zrodla()
         self.odswiez()
 
@@ -253,10 +254,7 @@ class ZakladkaNaZywo(QWidget):
 
     # komunikat dla czytnika ekranu (bledy pilne, reszta "grzecznie", po skonczeniu mowy)
     def ogloś(self, tekst, pilne=False):
-        zdarzenie = QAccessibleAnnouncementEvent(self.napis_stanu, tekst)
-        zdarzenie.setPoliteness(QAccessible.AnnouncementPoliteness.Assertive if pilne
-                                else QAccessible.AnnouncementPoliteness.Polite)
-        QAccessible.updateAccessibility(zdarzenie)
+        oglos(self.napis_stanu, tekst, pilne)
 
     def ustaw_stan(self, tekst, pilne=False):
         self.napis_stanu.setText(tekst)
@@ -380,11 +378,9 @@ class ZakladkaNaZywo(QWidget):
             QMessageBox.warning(self, "Popraw ustawienia", "\n".join(bledy))
             (self.pole_adresu if self.wybor_rtsp.isChecked() else self.pole_filmu).setFocus()
             return
-        odpowiedz = QMessageBox.question(
-            self, "Uruchomić strumień?",
-            "Ocenzurowany strumień zostanie opublikowany od razu, bez akceptacji redaktora.\n"
-            "Ocenzurowana wersja zapisze się w magazynie.\n\nUruchomić?")
-        if odpowiedz != QMessageBox.Yes:
+        if not potwierdz(self, "Uruchomić strumień?",
+                         "Ocenzurowany strumień zostanie opublikowany od razu, bez akceptacji redaktora.\n"
+                         "Ocenzurowana wersja zapisze się w magazynie.\n\nUruchomić?"):
             return
 
         self.przycisk_start.setEnabled(False)
@@ -435,9 +431,7 @@ class ZakladkaNaZywo(QWidget):
     def stop(self):
         if not self.trwa_strumien():
             return
-        odpowiedz = QMessageBox.question(self, "Zatrzymać strumień?",
-                                         "Widzowie przestaną odbierać obraz. Zatrzymać strumień?")
-        if odpowiedz != QMessageBox.Yes:
+        if not potwierdz(self, "Zatrzymać strumień?", "Widzowie przestaną odbierać obraz. Zatrzymać strumień?"):
             return
         self.przycisk_stop.setEnabled(False)
         self.ustaw_stan("Zatrzymywanie: dokańczamy to, co jest w drodze, i zapisujemy wynik…")
@@ -488,10 +482,8 @@ class ZakladkaNaZywo(QWidget):
         wpis = self.wybrany_wpis()
         if wpis is None:
             return
-        odpowiedz = QMessageBox.question(self, "Usunąć wpis?",
-                                         f"Usunąć wpis „{wpis.get('nazwa', '')}” ({wpis.get('start', '')}) "
-                                         "razem z zapisanym wynikiem?")
-        if odpowiedz != QMessageBox.Yes:
+        if not potwierdz(self, "Usunąć wpis?",
+                         f"Usunąć wpis „{wpis.get('nazwa', '')}” ({wpis.get('start', '')}) razem z zapisanym wynikiem?"):
             return
         try:
             magazyn.usun_strumien(wpis["id"])
