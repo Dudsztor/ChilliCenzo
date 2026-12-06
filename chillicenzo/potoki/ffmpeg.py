@@ -7,6 +7,7 @@ import queue
 import subprocess
 import tempfile
 import threading
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -15,6 +16,20 @@ log = logging.getLogger(__name__)
 
 # po tylu sekundach uznajemy ze ffprobe sie zawiesil
 LIMIT_CZASU = 60
+# ile sekund strumien RTSP moze milczec (polaczenie albo brak danych), zanim ffprobe sie podda
+LIMIT_RTSP_S = 10
+
+
+# czy to adres strumienia RTSP (a nie plik)
+def czy_rtsp(sciezka):
+    return str(sciezka).lower().startswith(("rtsp://", "rtsps://"))
+
+
+# opcje wejscia dla strumienia RTSP: TCP (bez gubienia pakietow) i limit czasu zamiast czekania bez konca
+def opcje_rtsp(sciezka):
+    if not czy_rtsp(sciezka):
+        return []
+    return ["-rtsp_transport", "tcp", "-timeout", str(LIMIT_RTSP_S * 1_000_000)]
 
 # najwieksza szerokosc/wysokosc filmu, ktora koduje karta graficzna (NVENC), wieksze koduje procesor
 MAKS_BOK_KARTY = 4096
@@ -88,8 +103,7 @@ def na_liczbe(tekst):
 def odczytaj_film(sciezka, wymagaj_dlugosci=True):
     # pytamy ffprobe o kodek, rozdzielczosc i dlugosc
     polecenie = ["ffprobe", "-v", "error"]
-    if str(sciezka).startswith("rtsp://"):
-        polecenie += ["-rtsp_transport", "tcp"]
+    polecenie += opcje_rtsp(sciezka)
     polecenie += [
         "-select_streams", "v:0",
         "-show_entries", "stream=codec_name,width,height,duration,r_frame_rate,avg_frame_rate:stream_side_data=rotation"
@@ -105,8 +119,11 @@ def odczytaj_film(sciezka, wymagaj_dlugosci=True):
         # ffprobe sie zawiesil, pewnie przez uszkodzony plik
         raise BladFilmu("Odczyt pliku trwał zbyt długo. Plik może być uszkodzony.")
 
-    # ffprobe sie wywalil = plik to nie film albo jest uszkodzony
+    # ffprobe sie wywalil = plik to nie film albo jest uszkodzony (albo strumien nie odpowiada)
     if wynik.returncode != 0:
+        if czy_rtsp(sciezka):
+            raise BladFilmu("Nie udało się połączyć ze strumieniem RTSP. Sprawdź adres, login i hasło "
+                            "oraz czy źródło nadaje.")
         raise BladFilmu("Nie udało się odczytać pliku. Może to nie jest film?")
 
     # ffprobe zwraca jsona, zamieniamy go na slownik
@@ -303,8 +320,7 @@ def czytaj_klatki_w_tle(sciezka, szerokosc, wysokosc, fps=None):
 # czy film ma sciezke dzwiekowa
 def ma_dzwiek(sciezka):
     polecenie = ["ffprobe", "-v", "error"]
-    if str(sciezka).startswith("rtsp://"):
-        polecenie += ["-rtsp_transport", "tcp"]
+    polecenie += opcje_rtsp(sciezka)
     polecenie += ["-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", str(sciezka)]
     try:
         wynik = subprocess.run(polecenie, capture_output=True, text=True, timeout=LIMIT_CZASU)
@@ -380,6 +396,9 @@ def czy_nvenc():
 # ustawienia kodera obrazu
 # kodek audio w wynikowych plikach MP4/MOV
 KODEK_AUDIO = ["-c:a", "libmp3lame", "-b:a", "192k"]
+# dzwiek w trybie na zywo: RTSP/RTP slabo obsluguje MP3 (odtwarzacze i serwery), a jedno kodowanie idzie
+# naraz do strumienia i do pliku w magazynie, wiec AAC tez w pliku
+KODEK_AUDIO_NA_ZYWO = ["-c:a", "aac", "-b:a", "128k"]
 
 
 # karta graficzna koduje 4K kilka razy szybciej i nie zabiera procesora (Whisper liczy w tym czasie)
@@ -392,6 +411,40 @@ def opcje_kodera(szerokosc, wysokosc):
         if typ == "amf":
             return ["-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "22", "-qp_p", "22"]
     return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]
+
+
+# dodatkowe opcje kodera w trybie na zywo: klatka kluczowa co 2 s (nowy widz szybko dostaje obraz),
+# bez klatek B (nie czekamy na klatki z przyszlosci) i tryb niskiego opoznienia kodera
+# opcje = wynik opcje_kodera (z niego bierzemy koder)
+# zmierzone (640x384, 30 kl/s, koder -> RTSP -> dekoder): x264 veryfast bez zerolatency ok. 835 ms
+# (czeka na ok. 25 klatek "lookahead"), z zerolatency ok. 70 ms; NVENC p4 ok. 135 ms, z -tune ll -delay 0
+# ok. 70 ms; sam MediaMTX dokladal ponizej 1 ms
+def opcje_na_zywo(fps, opcje=()):
+    opcje = list(opcje)
+    kodek = opcje[opcje.index("-c:v") + 1] if "-c:v" in opcje[:-1] else "libx264"
+    wynik = ["-g", str(max(1, round(2 * fps))), "-bf", "0"]
+    if kodek == "h264_nvenc":
+        wynik += ["-tune", "ll", "-delay", "0", "-zerolatency", "1"]
+    elif kodek == "h264_amf":
+        wynik += ["-usage", "lowlatency"]
+    elif kodek == "libx264":
+        wynik += ["-tune", "zerolatency"]
+    return wynik
+
+
+# wyjscie muxera: plik albo (w trybie na zywo) naraz strumien RTSP i plik przez muxer tee
+# plik w trybie na zywo jest fragmentowanym MP4 (czytelny tez po przerwaniu strumienia)
+# awaria serwera RTSP nie przerywa zapisu pliku (onfail=ignore)
+def opcje_wyjscia(plik=None, rtsp=None):
+    if rtsp is None:
+        return [str(plik)]
+    if plik is None:
+        return ["-f", "rtsp", "-rtsp_transport", "tcp", str(rtsp)]
+    # w tee odwrotny ukosnik jest znakiem specjalnym, wiec sciezka z ukosnikami "/"
+    sciezka = Path(plik).as_posix()
+    return ["-flags", "+global_header", "-f", "tee",
+            f"[f=rtsp:rtsp_transport=tcp:onfail=ignore]{rtsp}|"
+            f"[f=mp4:movflags=+frag_keyframe+empty_moov+default_base_moof]{sciezka}"]
 
 
 # zapis wyniku: klatki wysylamy do ffmpeg, a dzwiek bierze z oryginalu

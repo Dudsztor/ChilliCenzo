@@ -22,6 +22,9 @@ STATUS_PRZETWARZANIE = "PRZETWARZANIE"
 STATUS_DO_AKCEPTACJI = "DO_AKCEPTACJI"
 STATUS_ZAAKCEPTOWANY = "ZAAKCEPTOWANY"
 STATUS_ODRZUCONY = "ODRZUCONY"
+# strumienie na zywo (bez akceptacji redaktora): trwa / skonczony (tez po bledzie, z opisem)
+STATUS_NA_ZYWO = "NA_ZYWO"
+STATUS_ZAKONCZONY = "ZAKONCZONY"
 
 # ile najwyzej zdjec (albo wektorow cech) moze miec reporter
 MAKS_ZDJEC_REPORTERA = 15
@@ -109,6 +112,34 @@ class UstawieniaZadania:
             if szer < 1280 or szer > 3840 or wys < 720 or wys > 2160:
                 bledy.append("Rozdzielczość wyniku musi mieścić się od 1280x720 do 3840x2160.")
 
+        return bledy
+
+
+# filmy, ktore mozna nadac na zywo: jeszcze bez ocenzurowanej wersji (jak w "Nowym zadaniu")
+STATUSY_FILMU_DO_STRUMIENIA = [STATUS_OCZEKUJE, STATUS_ODRZUCONY]
+
+
+# skad bierzemy strumien na zywo: adres RTSP albo film z magazynu (nadawany w tempie odtwarzania)
+@dataclass
+class UstawieniaStrumienia:
+    zrodlo_rtsp: str = None  # rtsp://... albo rtsps://...
+    film: dict = None  # wpis filmu z listy magazynu
+
+    def bledy(self):
+        bledy = []
+        if (self.zrodlo_rtsp is None) == (self.film is None):
+            bledy.append("Wybierz jedno źródło: adres RTSP albo film z magazynu.")
+        elif self.zrodlo_rtsp is not None:
+            adres = self.zrodlo_rtsp.strip()
+            if not adres.lower().startswith(("rtsp://", "rtsps://")) or len(adres) <= len("rtsp://"):
+                bledy.append("Adres źródła musi zaczynać się od rtsp:// albo rtsps://.")
+            elif any(znak.isspace() for znak in adres):
+                bledy.append("Adres źródła nie może zawierać spacji.")
+        elif self.film.get("oryginal_usuniety"):
+            bledy.append("Oryginał tego filmu został już usunięty (retencja).")
+        elif self.film.get("status", STATUS_OCZEKUJE) not in STATUSY_FILMU_DO_STRUMIENIA:
+            bledy.append("Jako strumień można nadać tylko film, który nie ma jeszcze ocenzurowanej wersji "
+                         "(czeka na przetworzenie albo został odrzucony).")
         return bledy
 
 

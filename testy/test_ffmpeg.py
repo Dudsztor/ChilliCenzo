@@ -102,3 +102,12 @@ def test_opcje_kodera_amf_i_x264(monkeypatch):
     monkeypatch.setitem(ffmpeg.KODER, "karta", None)
     monkeypatch.setattr(ffmpeg, "_sprawdz_koder", lambda kodek: False)
     assert "libx264" in ffmpeg.opcje_kodera(1920, 1080)
+
+
+# tryb na zywo: koder bez czekania na kolejne klatki (x264 bez zerolatency dokladal ok. 0,8 s)
+def test_opcje_na_zywo():
+    assert ffmpeg.opcje_na_zywo(30, ["-c:v", "libx264", "-preset", "veryfast"]) == [
+        "-g", "60", "-bf", "0", "-tune", "zerolatency"]
+    assert ffmpeg.opcje_na_zywo(25, ["-c:v", "h264_nvenc"])[4:] == ["-tune", "ll", "-delay", "0", "-zerolatency", "1"]
+    assert ffmpeg.opcje_na_zywo(25, ["-c:v", "h264_amf"])[4:] == ["-usage", "lowlatency"]
+    assert ffmpeg.opcje_na_zywo(10) == ["-g", "20", "-bf", "0", "-tune", "zerolatency"]

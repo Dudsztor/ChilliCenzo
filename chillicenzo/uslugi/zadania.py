@@ -2,16 +2,22 @@
 # OCZEKUJE -> PRZETWARZANIE -> DO_AKCEPTACJI (diagram sekwencji w DIW, kroki 2-18)
 
 import logging
+import threading
 import time
 import uuid
-from dataclasses import asdict
+from dataclasses import asdict, replace
+from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from chillicenzo.dane import magazyn
 from chillicenzo.kontrakty import (
-    STATUS_DO_AKCEPTACJI, STATUS_OCZEKUJE, STATUS_ODRZUCONY, STATUS_PRZETWARZANIE, STATUS_ZAAKCEPTOWANY,
+    ROLA_ADMIN, STATUS_DO_AKCEPTACJI, STATUS_NA_ZYWO, STATUS_OCZEKUJE, STATUS_ODRZUCONY, STATUS_PRZETWARZANIE,
+    STATUS_ZAAKCEPTOWANY, STATUS_ZAKONCZONY, TYP_STRUMIEN, BrakUprawnien,
 )
-from chillicenzo.potoki.broker.uruchom import przetworz_film
+from chillicenzo.logi import ukryj_haslo
+from chillicenzo.potoki import serwer_rtsp
+from chillicenzo.potoki.broker.uruchom import Zatrzymano, przetworz_film
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +37,18 @@ def ustaw_zadanie(film, ustawienia, folder=magazyn.FOLDER_MAGAZYNU, sciezka_mp3=
         raise magazyn.BladMagazynu("Oryginał tego filmu został już usunięty (retencja).")
     magazyn.ustaw_dzwiek(film["plik"], sciezka_mp3, folder)
     return magazyn.zmien_film(film["plik"], folder, ustawienia=asdict(ustawienia))
+
+
+# zdjecia reportera jako jawne kopie (wektor cech liczy z nich proces twarzy), dopisuje je do listy kopie
+def kopie_zdjec_reportera(ustawienia, folder, kopie):
+    zdjecia = []
+    if ustawienia.rozmazuj_twarze:
+        for zdjecie in ustawienia.zdjecia_reportera:
+            kopia, czy_kopia = magazyn.odszyfruj_sciezke(zdjecie, folder)
+            zdjecia.append(kopia)
+            if czy_kopia:
+                kopie.append(kopia)
+    return zdjecia
 
 
 # przetworzenie zadania (krok 8-17) przez brokera (patrz potoki/broker/uruchom.py), postep = funkcja z procentem
@@ -63,14 +81,7 @@ def przetworz_zadanie(film, ustawienia, postep=None, folder=magazyn.FOLDER_MAGAZ
             kopia_dzwieku = magazyn.odszyfruj_kopie(film["dzwiek"], folder)
             kopie.append(kopia_dzwieku)
 
-        # zdjecia reportera tez jako jawne kopie, wektor cech liczy z nich proces twarzy
-        zdjecia = []
-        if ustawienia.rozmazuj_twarze:
-            for zdjecie in ustawienia.zdjecia_reportera:
-                kopia, czy_kopia = magazyn.odszyfruj_sciezke(zdjecie, folder)
-                zdjecia.append(kopia)
-                if czy_kopia:
-                    kopie.append(kopia)
+        zdjecia = kopie_zdjec_reportera(ustawienia, folder, kopie)
 
         # cale przetwarzanie robi broker: film jako strumien RTSP, modele w osobnych procesach naraz
         statystyki = przetworz_film(kopia_filmu, jawny_wynik, ustawienia, zdjecia, postep, kopia_dzwieku)
@@ -169,3 +180,121 @@ def zdecyduj(film, zaakceptowany, kto, folder=magazyn.FOLDER_MAGAZYNU):
     else:
         status = STATUS_ODRZUCONY
     return magazyn.zmien_film(film["plik"], folder, status=status, decyzja=kto)
+
+
+# ---------- strumien na zywo ----------
+# bez akceptacji redaktora: ocenzurowany obraz i dzwiek ida od razu na lokalny serwer RTSP (MediaMTX),
+# a ta sama wersja zapisuje sie (zaszyfrowana) w magazynie; uruchomic moze tylko admin
+
+# jeden strumien naraz (karta graficzna i modele)
+_blokada_strumienia = threading.Lock()
+
+
+def trwa_strumien():
+    return _blokada_strumienia.locked()
+
+
+# uzytkownik = zalogowany Uzytkownik, zrodlo = UstawieniaStrumienia
+# rozpoczeto(wpis) = wolane, jak wpis jest na liscie i znany jest adres dla widzow (zanim wczytaja sie modele)
+# stan(dict) = co sekunde opoznienie (patrz przetworz_film), zatrzymaj = threading.Event
+# serwer = SerwerRtsp (domyslnie wspolny serwer aplikacji)
+# zwraca wpis strumienia po zakonczeniu (status ZAKONCZONY, z bledem albo bez)
+def uruchom_strumien(ustawienia, zrodlo, uzytkownik, rozpoczeto=None, stan=None, zatrzymaj=None,
+                     folder=magazyn.FOLDER_MAGAZYNU, serwer=None):
+    if uzytkownik is None or uzytkownik.rola != ROLA_ADMIN:
+        raise BrakUprawnien("Strumień na żywo może uruchomić tylko administrator.")
+    bledy = ustawienia.bledy() + zrodlo.bledy()
+    if bledy:
+        raise ValueError("\n".join(bledy))
+    if not _blokada_strumienia.acquire(blocking=False):
+        raise magazyn.BladMagazynu("Strumień na żywo już trwa. Zatrzymaj go, zanim uruchomisz następny.")
+    try:
+        return _nadawaj(ustawienia, zrodlo, uzytkownik, rozpoczeto, stan, zatrzymaj, Path(folder), serwer)
+    finally:
+        _blokada_strumienia.release()
+
+
+def _nadawaj(ustawienia, zrodlo, uzytkownik, rozpoczeto, stan, zatrzymaj, folder, serwer):
+    # wynik zawsze MP4 (fragmentowany, czytelny tez po przerwaniu)
+    ustawienia = replace(ustawienia, format_wyjscia="mp4")
+    if serwer is None:
+        serwer = serwer_rtsp.serwer()
+    else:
+        serwer.uruchom()
+    id_strumienia = uuid.uuid4().hex[:12]
+    nazwa_wyniku = uuid.uuid4().hex + ".mp4"
+    jawny_wynik = folder / magazyn.FOLDER_TYMCZASOWY / nazwa_wyniku
+    jawny_wynik.parent.mkdir(parents=True, exist_ok=True)
+    if zrodlo.zrodlo_rtsp is not None:
+        adres = zrodlo.zrodlo_rtsp.strip()
+        nazwa = f"RTSP {urlsplit(adres).hostname or ''}".strip()
+        opis_zrodla = ukryj_haslo(adres)
+    else:
+        nazwa = zrodlo.film["nazwa"]
+        opis_zrodla = f"film z magazynu: {zrodlo.film['nazwa']}"
+    start = time.time()
+    wpis = magazyn.dodaj_strumien({
+        "id": id_strumienia,
+        "typ": TYP_STRUMIEN,
+        "nazwa": nazwa,
+        "zrodlo": opis_zrodla,
+        "status": STATUS_NA_ZYWO,
+        "uruchomil": uzytkownik.login,
+        "start": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "start_czas": start,
+        "adres": serwer.adres_dla_widzow(id_strumienia),
+        "wynik": "",
+        "wynik_tymczasowy": nazwa_wyniku,
+        "ustawienia": asdict(ustawienia),
+    }, folder)
+    log.info("Strumien %s: start (%s), uruchomil %s, twarze=%s, tekst=%s, glos=%s", id_strumienia, opis_zrodla,
+             uzytkownik.login, ustawienia.rozmazuj_twarze, ustawienia.rozmazuj_tekst, ustawienia.moduluj_glos)
+    if rozpoczeto is not None:
+        rozpoczeto(wpis)
+
+    kopie = []
+    zmiany = {}
+    try:
+        kopia_filmu = kopia_dzwieku = None
+        if zrodlo.film is not None:
+            kopia_filmu = magazyn.odszyfruj_kopie(zrodlo.film["plik"], folder)
+            kopie.append(kopia_filmu)
+            if zrodlo.film.get("dzwiek"):
+                kopia_dzwieku = magazyn.odszyfruj_kopie(zrodlo.film["dzwiek"], folder)
+                kopie.append(kopia_dzwieku)
+        zdjecia = kopie_zdjec_reportera(ustawienia, folder, kopie)
+        statystyki = przetworz_film(
+            kopia_filmu, jawny_wynik, ustawienia, zdjecia, None, kopia_dzwieku,
+            rtsp_url=zrodlo.zrodlo_rtsp.strip() if zrodlo.zrodlo_rtsp else None,
+            wyjscie_rtsp=serwer.adres_publikacji(id_strumienia), stan=stan, zatrzymaj=zatrzymaj,
+        )
+        magazyn.zaszyfruj_wynik(jawny_wynik, nazwa_wyniku, folder)
+        zmiany = {
+            "wynik": nazwa_wyniku,
+            "klatki": statystyki["klatki"],
+            "twarze": statystyki["zamaskowane_twarze"],
+            "klatki_z_tekstem": statystyki["klatki_z_tekstem"],
+            "wyciszenia": statystyki["wyciszenia"],
+            "opoznienie_maks_s": round(statystyki["opoznienie_maks_s"], 2),
+            "opoznienie_srednie_s": round(statystyki["opoznienie_srednie_s"], 2),
+            "zatrzymano": statystyki["zatrzymano"],
+            "zrodlo_przerwane": statystyki["zrodlo_przerwane"],
+            "rozmiar_wyniku": (folder / nazwa_wyniku).stat().st_size,
+        }
+    except Zatrzymano as blad:
+        log.info("Strumien %s: zatrzymany przed rozpoczeciem", id_strumienia)
+        zmiany = {"zatrzymano": True, "blad": ukryj_haslo(str(blad))}
+    except Exception as blad:
+        log.exception("Strumien %s: blad po %.0f s", id_strumienia, time.time() - start)
+        zmiany = {"blad": ukryj_haslo(str(blad))}
+    finally:
+        magazyn.usun_kopie(jawny_wynik)
+        for kopia in kopie:
+            magazyn.usun_kopie(kopia)
+        czas = time.time() - start
+        wpis = magazyn.zmien_strumien(
+            id_strumienia, folder, status=STATUS_ZAKONCZONY, wynik_tymczasowy="",
+            koniec=datetime.now().strftime("%Y-%m-%d %H:%M:%S"), czas_trwania=round(czas), **zmiany)
+    log.info("Strumien %s: koniec po %.0f s, %s", id_strumienia, time.time() - start,
+             "blad" if wpis.get("blad") else "wynik zapisany")
+    return wpis

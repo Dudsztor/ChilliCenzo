@@ -1,6 +1,7 @@
 // wyjscie: dopisuje gotowe (ocenzurowane) klatki do koderka ffmpeg
 // klatki przychodza od brokera juz po kolei, a my piszemy je surowo (yuv420p) na stdout,
 // skad czyta je ffmpeg uruchomiony przez aplikacje (patrz uruchom.py)
+// w WIAD_ZROBIONE (dodatkowe1) odsylamy, ile ms klatka byla w potoku (do pomiaru opoznienia)
 //
 // wyjscie.exe --id ID
 
@@ -62,6 +63,8 @@ int main(int argc, char **argv) {
             razem += zapisane;
         }
         QueryPerformanceCounter(&t1);
+        // opoznienie obrazu w potoku: od odebrania klatki przez producenta do oddania jej koderowi (ms)
+        uint64_t wiek_us = n->czas_wejscia_us ? teraz_us() - n->czas_wejscia_us : 0;
 
         Wiadomosc zrobione = {0};
         zrobione.rodzaj = WIAD_ZROBIONE;
@@ -69,6 +72,7 @@ int main(int argc, char **argv) {
         zrobione.miejsce = w.miejsce;
         zrobione.nr = w.nr;
         zrobione.czas_us = (uint32_t)((t1.QuadPart - t0.QuadPart) * 1000000 / czestotliwosc.QuadPart);
+        zrobione.dodatkowe1 = (uint32_t)(wiek_us / 1000 > 0xFFFFFFFFull ? 0xFFFFFFFFull : wiek_us / 1000);
         if (!wyslij(rura, &zrobione)) break;
     }
     return 0;

@@ -116,6 +116,13 @@ try {
         Write-Warning "Nie udalo sie pobrac whisper.cpp Vulkan teraz ($_). Aplikacja sprobuje ponownie przy pierwszym starcie albo uzyje CPU/CUDA."
     }
 
+    Write-Host "Pobieranie MediaMTX (lokalny serwer RTSP dla trybu na zywo)..."
+    try {
+        Uruchom-Krok "Pobieranie MediaMTX" { & $py (Join-Path $PSScriptRoot "skrypty\pobierz_mediamtx.py") }
+    } catch {
+        Write-Warning "Nie udalo sie pobrac MediaMTX teraz ($_). Tryb na zywo zadziala po uruchomieniu: .venv\Scripts\python.exe skrypty\pobierz_mediamtx.py"
+    }
+
     Write-Host ""
     Write-Host "[6/6] Gotowe! Uruchom aplikacje poleceniem:"
     Write-Host "  .\.venv\Scripts\python.exe app.py" -ForegroundColor Green

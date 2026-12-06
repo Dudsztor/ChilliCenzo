@@ -11,7 +11,8 @@
 //
 // uruchamianie (robi to aplikacja, patrz uruchom.py):
 //   broker.exe --id ID --twarze 1 --tekst 1 --audio 1 --cenzorzy 2 --statystyki plik.json
-// na wyjsciu (stdout) co chwile "POSTEP n" (ile klatek zapisano), na koncu "KONIEC" albo "BLAD opis"
+// na wyjsciu (stdout) co chwile "POSTEP n" (ile klatek zapisano), co sekunde "OPOZNIENIE srednio_ms maks_ms"
+// (ile ms klatki byly w potoku przez ostatnia sekunde), na koncu "KONIEC" albo "BLAD opis"
 
 #include "protokol.h"
 
@@ -56,7 +57,7 @@ typedef struct {
     int czeka_na;          // ile wykryc jeszcze nie oddalo ramek
     uint32_t flagi;
     uint32_t ile_ramek;
-    Ramka ramki[MAKS_RAMEK];
+    Ramka ramki[2 * MAKS_RAMEK];  // twarze i tekst razem, przed polaczeniem (polacz_ramki)
 } StanMiejsca;
 
 // statystyki czasu pracy jednej roli
@@ -91,8 +92,25 @@ static uint64_t g_zapisane = 0;
 static uint64_t g_klatki_z_tekstem = 0;
 static uint64_t g_klatki_z_twarzami = 0;
 static uint64_t g_cale_klatki = 0;
+static uint64_t g_polaczone_klatki = 0;  // klatki, w ktorych bylo za duzo ramek i laczylismy sasiednie
 static uint32_t g_twarze_razem = 0;
 static uint64_t g_licznik_cenzora = 0;
+static uint32_t g_flagi_konca = 0;  // FLAGA_ZRODLO_PRZERWANE / FLAGA_ZATRZYMANO z WIAD_KONIEC_ZRODLA
+
+// opoznienie obrazu w potoku (ms): w oknie 1 s (do wypisania) i przez caly czas (do statystyk)
+typedef struct {
+    uint64_t ile;
+    uint64_t suma_ms;
+    uint32_t maks_ms;
+} Opoznienie;
+static Opoznienie g_opoznienie_okno;
+static Opoznienie g_opoznienie_razem;
+
+static void dolicz_opoznienie(Opoznienie *o, uint32_t ms) {
+    o->ile++;
+    o->suma_ms += ms;
+    if (ms > o->maks_ms) o->maks_ms = ms;
+}
 
 // ---------- rura ----------
 
@@ -232,8 +250,66 @@ static void wysylaj_do_wyjscia(void) {
 }
 
 // oba wykrywania oddaly ramki: do cenzora (cenzorzy po kolei) albo od razu do wyjscia
+// ramka z zapasem jako prostokat x0, y0, x1, y1 (tak jak liczy ja cenzor.c)
+static void obrys_ramki(const Ramka *r, uint32_t p[4]) {
+    p[0] = r->x > r->zapas ? (uint32_t)r->x - r->zapas : 0;
+    p[1] = r->y > r->zapas ? (uint32_t)r->y - r->zapas : 0;
+    p[2] = (uint32_t)r->x + r->szer + r->zapas;
+    p[3] = (uint32_t)r->y + r->wys + r->zapas;
+}
+
+// za duzo ramek (twarze i tekst razem ponad MAKS_RAMEK): laczymy sasiednie, az sie zmieszcza
+// (to samo co polacz_ramki w wspolne.py), zamiast zamazywac cala klatke, ktora migalaby widzowi
+// laczymy pare, ktorej wspolny prostokat dodaje najmniej powierzchni; wynik obejmuje obie ramki
+// razem z zapasem i ma wieksza z kratek
+static void polacz_ramki(Ramka *ramki, uint32_t *ile, uint32_t maks) {
+    uint32_t p[2 * MAKS_RAMEK][4];
+    uint32_t n = *ile;
+    for (uint32_t i = 0; i < n; ++i) obrys_ramki(&ramki[i], p[i]);
+    while (n > maks) {
+        uint32_t najl_i = 0, najl_j = 1;
+        int64_t najl = INT64_MAX;
+        for (uint32_t i = 0; i < n; ++i) {
+            int64_t pole_i = (int64_t)(p[i][2] - p[i][0]) * (p[i][3] - p[i][1]);
+            for (uint32_t j = i + 1; j < n; ++j) {
+                int64_t pole_j = (int64_t)(p[j][2] - p[j][0]) * (p[j][3] - p[j][1]);
+                uint32_t x0 = min(p[i][0], p[j][0]), y0 = min(p[i][1], p[j][1]);
+                uint32_t x1 = max(p[i][2], p[j][2]), y1 = max(p[i][3], p[j][3]);
+                int64_t koszt = (int64_t)(x1 - x0) * (y1 - y0) - pole_i - pole_j;
+                if (koszt < najl) {
+                    najl = koszt;
+                    najl_i = i;
+                    najl_j = j;
+                }
+            }
+        }
+        uint32_t *a = p[najl_i], *b = p[najl_j];
+        a[0] = min(a[0], b[0]);
+        a[1] = min(a[1], b[1]);
+        a[2] = max(a[2], b[2]);
+        a[3] = max(a[3], b[3]);
+        if (ramki[najl_j].kratka > ramki[najl_i].kratka) ramki[najl_i].kratka = ramki[najl_j].kratka;
+        // ostatnia na miejsce usunietej
+        --n;
+        memcpy(p[najl_j], p[n], sizeof(p[0]));
+        ramki[najl_j] = ramki[n];
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        ramki[i].x = (uint16_t)min(p[i][0], 65535u);
+        ramki[i].y = (uint16_t)min(p[i][1], 65535u);
+        ramki[i].szer = (uint16_t)min(p[i][2] - p[i][0], 65535u);
+        ramki[i].wys = (uint16_t)min(p[i][3] - p[i][1], 65535u);
+        ramki[i].zapas = 0;
+    }
+    *ile = n;
+}
+
 static void po_wykryciu(uint32_t m) {
     StanMiejsca *s = &g_miejsca[m];
+    if (s->ile_ramek > MAKS_RAMEK) {
+        polacz_ramki(s->ramki, &s->ile_ramek, MAKS_RAMEK);
+        g_polaczone_klatki++;
+    }
     if (s->ile_ramek == 0 && !(s->flagi & FLAGA_CALA_KLATKA)) {
         s->etap = ETAP_GOTOWA;
         wysylaj_do_wyjscia();
@@ -302,8 +378,8 @@ static void wynik_wykrycia(Proces *p, const Wiadomosc *w) {
     }
     s->flagi |= (w->flagi & FLAGA_CALA_KLATKA);
     for (uint32_t i = 0; i < w->ile_ramek && i < MAKS_RAMEK; ++i) {
-        if (s->ile_ramek >= MAKS_RAMEK) {
-            // ramek jest wiecej niz miejsca w wiadomosci: zamazujemy cala klatke
+        if (s->ile_ramek >= 2 * MAKS_RAMEK) {
+            // nie powinno sie zdarzyc (dwa wykrycia po najwyzej MAKS_RAMEK), ale na wszelki wypadek
             s->flagi |= FLAGA_CALA_KLATKA;
             break;
         }
@@ -318,9 +394,15 @@ static void zapisz_statystyki(double sekundy) {
     FILE *f = fopen(g_plik_statystyk, "w");
     if (!f) return;
     fprintf(f, "{\n  \"klatki\": %llu,\n  \"klatki_z_tekstem\": %llu,\n  \"klatki_z_twarzami\": %llu,\n"
-               "  \"cale_klatki\": %llu,\n  \"twarze\": %u,\n  \"czas_s\": %.2f,\n  \"czasy_ms\": {",
+               "  \"cale_klatki\": %llu,\n  \"polaczone_klatki\": %llu,\n  \"twarze\": %u,\n  \"czas_s\": %.2f,\n"
+               "  \"opoznienie_ms\": {\"srednio\": %.1f, \"maks\": %u},\n"
+               "  \"zrodlo_przerwane\": %s,\n  \"zatrzymano\": %s,\n  \"czasy_ms\": {",
             (unsigned long long)g_zapisane, (unsigned long long)g_klatki_z_tekstem,
-            (unsigned long long)g_klatki_z_twarzami, (unsigned long long)g_cale_klatki, g_twarze_razem, sekundy);
+            (unsigned long long)g_klatki_z_twarzami, (unsigned long long)g_cale_klatki,
+            (unsigned long long)g_polaczone_klatki, g_twarze_razem, sekundy,
+            g_opoznienie_razem.ile ? (double)g_opoznienie_razem.suma_ms / (double)g_opoznienie_razem.ile : 0.0,
+            g_opoznienie_razem.maks_ms, (g_flagi_konca & FLAGA_ZRODLO_PRZERWANE) ? "true" : "false",
+            (g_flagi_konca & FLAGA_ZATRZYMANO) ? "true" : "false");
     bool pierwszy = true;
     for (uint32_t r = ROLA_PRODUCENT; r <= ROLA_WYJSCIE; ++r) {
         Czasy *c = &g_czasy[r];
@@ -376,6 +458,8 @@ static void obsluz(Proces *p, const Wiadomosc *w) {
             } else if (p->rola == ROLA_WYJSCIE) {
                 zwolnij_miejsce(w->miejsce);
                 g_zapisane++;
+                dolicz_opoznienie(&g_opoznienie_okno, w->dodatkowe1);
+                dolicz_opoznienie(&g_opoznienie_razem, w->dodatkowe1);
             } else if (p->rola == ROLA_AUDIO) {
                 zwolnij_miejsce(w->miejsce);
                 g_kawalki_zrobione++;
@@ -385,8 +469,11 @@ static void obsluz(Proces *p, const Wiadomosc *w) {
             g_koniec_zrodla = true;
             g_liczba_klatek = w->dodatkowe1;
             g_kawalki_dzwieku = w->dodatkowe2;
-            printf("ZRODLO koniec, klatki %llu, kawalki dzwieku %llu\n", (unsigned long long)g_liczba_klatek,
-                   (unsigned long long)g_kawalki_dzwieku);
+            g_flagi_konca = w->flagi & (FLAGA_ZRODLO_PRZERWANE | FLAGA_ZATRZYMANO);
+            printf("ZRODLO koniec%s, klatki %llu, kawalki dzwieku %llu\n",
+                   (g_flagi_konca & FLAGA_ZATRZYMANO) ? " (zatrzymano)"
+                   : (g_flagi_konca & FLAGA_ZRODLO_PRZERWANE) ? " (zrodlo przestalo nadawac)" : "",
+                   (unsigned long long)g_liczba_klatek, (unsigned long long)g_kawalki_dzwieku);
             fflush(stdout);
             // wykrywanie tekstu trzyma kilka ostatnich klatek, az zobaczy nastepne, wiec prosimy o reszte
             wyslij_proste(ROLA_TWARZE, WIAD_DOKONCZ);
@@ -437,6 +524,7 @@ int main(int argc, char **argv) {
     ULONGLONG start_ms = GetTickCount64();
     ULONGLONG ostatnia_wiadomosc = start_ms;
     ULONGLONG ostatni_postep = start_ms;
+    ULONGLONG ostatnie_opoznienie = start_ms;
     ULONGLONG start_strumienia = 0;
     uint64_t pokazany_postep = (uint64_t)-1;
 
@@ -499,6 +587,17 @@ int main(int argc, char **argv) {
             pokazany_postep = g_zapisane;
             printf("POSTEP %llu\n", (unsigned long long)g_zapisane);
             fflush(stdout);
+        }
+
+        if (teraz - ostatnie_opoznienie >= 1000) {
+            ostatnie_opoznienie = teraz;
+            if (g_opoznienie_okno.ile) {
+                printf("OPOZNIENIE %llu %u\n",
+                       (unsigned long long)(g_opoznienie_okno.suma_ms / g_opoznienie_okno.ile),
+                       g_opoznienie_okno.maks_ms);
+                fflush(stdout);
+                memset(&g_opoznienie_okno, 0, sizeof(g_opoznienie_okno));
+            }
         }
 
         // po koncu zrodla i odebraniu wszystkich kawalkow dzwieku: mowa konczy od razu (nie czeka na koniec wideo)
