@@ -10,6 +10,10 @@ TLUMIENIE_ZGUBIONEJ = 0.5
 SEKUNDY_ZGUBIONEJ = 1.0
 # zgubiona twarz trzymamy tylko, jesli byla wykryta co najmniej tyle razy
 MIN_WYKRYC = 2
+# dodatkowy zapas ramki twarzy: czesc przesuniecia obrazu w tej klatce (rozmycie ruchem, niedokladny pomiar)
+# film 1080p (wzorzec = wykrycie na kazdej klatce): odkryte twarze bez przesuwania za kamera 1,38%,
+# z przesuwaniem i zapasem 0,5 - 0,69%, z zapasem 1,5 - 0,53% (rozmazane pole 11,2% -> 12,6%)
+ZAPAS_RUCHU = 1.5
 
 
 class FaceTracker:
@@ -31,6 +35,13 @@ class FaceTracker:
         area_a = (a[2] - a[0]) * (a[3] - a[1])
         area_b = (b[2] - b[0]) * (b[3] - b[1])
         return inter / (area_a + area_b - inter + 1e-6)
+
+    # ruch kamery: wszystkie twarze w kadrze przesuwaja sie o tyle samo (dx, dy w pikselach),
+    # wiec predkosc toru opisuje juz tylko wlasny ruch osoby
+    def przesun(self, dx, dy):
+        przesuniecie = np.array([dx, dy, dx, dy], dtype=np.float32)
+        for t in self.tracks.values():
+            t["box"] = t["box"] + przesuniecie
 
     def update(self, boxes, kpss):
         predicted = {tid: t["box"] + t["vel"] for tid, t in self.tracks.items()}
@@ -158,6 +169,11 @@ class FaceCensorEngine:
             }
         return self._streams[stream_id]
 
+    # czy w nastepnej klatce tego strumienia bedzie wykrywanie (tylko wtedy potrzebny jest obraz)
+    def czy_wykrywanie(self, stream_id: str = "default") -> bool:
+        stan = self._streams.get(stream_id)
+        return stan is None or stan["frame_idx"] % self.detect_interval == 0
+
     def reset_stream(self, stream_id: str = "default") -> None:
         """Zwalnia stan trackera dla zakończonego pliku lub rozłączonego RTSP."""
         self._streams.pop(stream_id, None)
@@ -192,6 +208,19 @@ class FaceCensorEngine:
             min(img_h, int(y2 + py)),
         )
 
+    # twarz 112x112 do rozpoznawania z wycinka pelnej klatki (zamiast z calej klatki BGR)
+    # norm_crop ustawia 5 punktow twarzy we wzorcu 112x112, w ktorym punkty zajmuja ok. 1/3 boku,
+    # wiec zapas 3 x rozpietosc punktow z kazdej strony z nadwyzka miesci caly obraz wyjsciowy
+    # (poza klatka i tak jest czarne, tak jak przy calej klatce)
+    @staticmethod
+    def _wyrownaj_z_wycinka(wycinek, kps):
+        kps = np.asarray(kps, dtype=np.float32)
+        lo, hi = kps.min(axis=0), kps.max(axis=0)
+        zapas = 3.0 * float(max(hi - lo)) + 8.0
+        obraz, (x0, y0) = wycinek(int(np.floor(lo[0] - zapas)), int(np.floor(lo[1] - zapas)),
+                                  int(np.ceil(hi[0] + zapas)), int(np.ceil(hi[1] + zapas)))
+        return face_align.norm_crop(obraz, landmark=kps - np.array([x0, y0], dtype=np.float32))
+
     @staticmethod
     def apply_pixel_blur(frame: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> None:
         roi = frame[y1:y2, x1:x2]
@@ -208,20 +237,49 @@ class FaceCensorEngine:
         stream_id: str = "default",
         fps: float = 30.0,
         apply_blur: bool = False,
+        przesuniecie=None,
+        rozmiar=None,
+        skala=None,
+        wycinek=None,
     ) -> list[dict]:
         """
         Przetwarza pojedynczą klatkę BGR.
         Zwraca listę wykrytych twarzy ze współrzędnymi (piksele i znormalizowane 0..1)
         oraz flagą `censor`. Jeśli `apply_blur=True`, modyfikuje `frame` w miejscu.
+        przesuniecie = (dx, dy) obrazu względem poprzedniej klatki (ruch kamery) albo None.
+        frame może być None w klatce bez wykrywania (patrz czy_wykrywanie), wtedy rozmiar = (szer, wys).
+        skala = (sx, sy): frame to zmniejszona kopia klatki o rozmiarze `rozmiar` (tylko do wykrywania),
+        ramki i punkty z wykrycia mnożymy przez skalę, żeby pasowały do pełnej klatki.
+        wycinek = funkcja (x1, y1, x2, y2) -> (obraz BGR, (x0, y0)) z pełnej klatki: twarz do rozpoznawania
+        wycinamy z pełnej rozdzielczości, a nie ze zmniejszonej kopii.
         """
-        h, w = frame.shape[:2]
+        if skala is not None:
+            w, h = rozmiar
+        elif frame is not None:
+            h, w = frame.shape[:2]
+        else:
+            w, h = rozmiar
         state_obj = self._get_stream_state(stream_id, fps=fps)
         frame_idx = state_obj["frame_idx"]
         tracker = state_obj["tracker"]
         memory = state_obj["memory"]
 
+        zapas_ruchu = 0.0
+        if przesuniecie is not None:
+            tracker.przesun(*przesuniecie)
+            zapas_ruchu = ZAPAS_RUCHU * float(np.hypot(*przesuniecie))
+
         if frame_idx % self.detect_interval == 0:
+            if frame is None:
+                raise ValueError("Klatka z wykrywaniem twarzy wymaga obrazu (patrz czy_wykrywanie).")
             bboxes, kpss = self.det_model.detect(frame, max_num=0, metric="default")
+            if skala is not None and bboxes.shape[0] > 0:
+                sx, sy = skala
+                bboxes = bboxes.copy()
+                bboxes[:, [0, 2]] *= sx
+                bboxes[:, [1, 3]] *= sy
+                if kpss is not None:
+                    kpss = kpss * np.array([sx, sy], dtype=np.float32)
             boxes = bboxes[:, :4] if bboxes.shape[0] > 0 else np.empty((0, 4), dtype=np.float32)
             landmarks = kpss if bboxes.shape[0] > 0 else []
             tracked_faces = tracker.update(boxes, landmarks)
@@ -234,7 +292,13 @@ class FaceCensorEngine:
             needs_verify = t_state is None or (frame_idx - t_state["last_verified"]) >= self.reverify_interval
             if needs_verify and kps is not None:
                 try:
-                    aligned = face_align.norm_crop(frame, landmark=kps)
+                    if wycinek is not None:
+                        aligned = self._wyrownaj_z_wycinka(wycinek, kps)
+                    elif skala is not None:
+                        aligned = face_align.norm_crop(
+                            frame, landmark=np.asarray(kps, np.float32) / np.array(skala, np.float32))
+                    else:
+                        aligned = face_align.norm_crop(frame, landmark=kps)
                     verify_jobs.append((tid, aligned))
                 except Exception:
                     pass
@@ -275,6 +339,9 @@ class FaceCensorEngine:
         for tid, box, _ in tracked_faces:
             current = memory[tid]
             should_censor = (not current["is_bob"]) if self.censor_policy == "except_bob" else current["is_bob"]
+            if zapas_ruchu:
+                box = np.asarray(box, dtype=np.float32) + np.array(
+                    [-zapas_ruchu, -zapas_ruchu, zapas_ruchu, zapas_ruchu], dtype=np.float32)
             x1, y1, x2, y2 = self._pad_and_clip(box, w, h, self.bbox_padding)
 
             if apply_blur and should_censor:
