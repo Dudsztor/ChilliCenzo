@@ -24,6 +24,7 @@ import time
 import uuid
 from pathlib import Path
 
+from chillicenzo.dane import szyfrowanie
 from chillicenzo.kontrakty import MAKS_DLUGOSC_FILMU_S, TOLERANCJA_DLUGOSCI_S
 from chillicenzo.logi import ukryj_haslo
 from chillicenzo.potoki import ffmpeg
@@ -265,7 +266,9 @@ def dlugosc_wyniku(dlugosc_filmu, z_pliku, sciezka_dzwieku=None):
 # ---------- caly film ----------
 
 # to samo co dawniej przetworz_film, tylko przez brokera
-# wejscie, sciezka_dzwieku (osobny MP3 albo None) i zdjecia_reportera to zwykle (odszyfrowane) pliki
+# wejscie i sciezka_dzwieku (osobny MP3 albo None) to zwykle pliki albo adresy http://127.0.0.1:... jawnej tresci
+# (patrz dane/serwer_plikow.py), zdjecia_reportera to pliki zwykle albo zaszyfrowane (proces twarzy
+# odszyfrowuje je w pamieci)
 # rtsp_url = opcjonalny bezposredni strumien RTSP zamiast pliku wejscie
 # wyjscie_rtsp = cel strumieniowy RTSP (tryb na zywo): z plikiem wyjscie wynik idzie naraz na serwer i do pliku
 #                (fragmentowany MP4, dzwiek AAC), a plik z dysku (wejscie) nadajemy w tempie rzeczywistym
@@ -366,7 +369,9 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
             wspolne += ["--atrapy", ATRAPY]
         if na_zywo:
             wspolne += ["--na-zywo"]
+        # procesy z modelami czytaja zaszyfrowane zdjecia reportera tym samym kluczem (sciezka, nie sam klucz)
         srodowisko = dict(os.environ, PYTHONIOENCODING="utf-8")
+        srodowisko[szyfrowanie.ZMIENNA_KLUCZA] = str(szyfrowanie.PLIK_KLUCZA)
         if ustawienia.rozmazuj_twarze:
             polecenie = wspolne + ["--rola", "twarze"]
             for zdjecie in zdjecia_reportera:

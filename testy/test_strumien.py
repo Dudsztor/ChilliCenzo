@@ -154,6 +154,55 @@ def test_strumien_z_filmu(magazyn_z_filmem, serwer):
     assert not (folder / wpis["wynik"]).exists() and magazyn.wczytaj_strumienie(folder) == []
 
 
+def film_do_strumienia(tmp_path, monkeypatch, dzwiek_s):
+    monkeypatch.setattr(uruchom, "ATRAPY", "tak")
+    plik = tmp_path / "film.mp4"
+    polecenie = ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=10:duration=12"]
+    if dzwiek_s:
+        polecenie += ["-f", "lavfi", "-i", f"sine=f=440:duration={dzwiek_s}", "-c:a", "aac"]
+    subprocess.run(polecenie + ["-c:v", "libx264", "-pix_fmt", "yuv420p", str(plik)], check=True)
+    folder = tmp_path / "magazyn"
+    return folder, magazyn.wgraj_film(plik, folder)
+
+
+# dzwiek konczy sie po 2 s, obraz trwa 12 s: dalej idzie cisza, wiec obraz nie czeka na dzwiek
+# (bez ciszy muxer trzymal obraz do konca, a serwer RTSP po 10 s bez danych rozlaczal nadawanie)
+def test_strumien_dzwiek_krotszy_niz_obraz(tmp_path, monkeypatch, serwer):
+    from chillicenzo.potoki.ffmpeg import czytaj_dzwiek
+
+    folder, film = film_do_strumienia(tmp_path, monkeypatch, dzwiek_s=2)
+    wpis = zadania.uruchom_strumien(UstawieniaZadania(), UstawieniaStrumienia(film=film), ADMIN,
+                                    folder=folder, serwer=serwer)
+    assert wpis["status"] == STATUS_ZAKONCZONY and not wpis.get("blad")
+    assert wpis["klatki"] >= 110
+    kopia = magazyn.odszyfruj_kopie(wpis["wynik"], folder)
+    try:
+        sekundy = len(czytaj_dzwiek(kopia, 16000)) / 16000
+    finally:
+        magazyn.usun_kopie(kopia)
+    # cisza idzie z zapasem za obrazem (i konczy sie razem ze zrodlem), wiec ostatnich sekund obrazu nie pokrywa
+    assert sekundy > 4
+
+
+# film bez sciezki dzwieku: strumien idzie z samym obrazem (nie ma muxera, ktory czekalby na dzwiek)
+def test_strumien_filmu_bez_dzwieku(tmp_path, monkeypatch, serwer):
+    folder, film = film_do_strumienia(tmp_path, monkeypatch, dzwiek_s=0)
+    odebrane = {}
+
+    def rozpoczeto(wpis):
+        adres = wpis["adres"].replace(wpis["adres"].split("/")[2], f"127.0.0.1:{serwer.port}")
+        watek = threading.Thread(target=lambda: odebrane.update(kodeki=odbierz(adres, 20)), daemon=True)
+        watek.start()
+        odebrane["watek"] = watek
+
+    wpis = zadania.uruchom_strumien(UstawieniaZadania(), UstawieniaStrumienia(film=film), ADMIN,
+                                    rozpoczeto=rozpoczeto, folder=folder, serwer=serwer)
+    odebrane["watek"].join(timeout=30)
+    assert odebrane["kodeki"] == ["h264"]
+    assert wpis["status"] == STATUS_ZAKONCZONY and not wpis.get("blad")
+    assert wpis["klatki"] >= 110
+
+
 def test_strumien_tylko_admin(magazyn_z_filmem, serwer):
     folder, film = magazyn_z_filmem
     with pytest.raises(BrakUprawnien):

@@ -37,3 +37,13 @@ def film_h264(tmp_path):
 def klucz_testowy(tmp_path_factory, monkeypatch):
     from chillicenzo.dane import szyfrowanie
     monkeypatch.setattr(szyfrowanie, "PLIK_KLUCZA", tmp_path_factory.getbasetemp() / "klucz_testowy.bin")
+
+
+# zdjecia reportera w testach to male obrazki bez twarzy, wiec sprawdzanie twarzy jest wylaczone
+# (test z oznaczeniem prawdziwe_twarze uzywa prawdziwego modelu)
+@pytest.fixture(autouse=True)
+def bez_wykrywania_twarzy(request, monkeypatch):
+    if "prawdziwe_twarze" in request.keywords:
+        return
+    from chillicenzo.dane import reporterzy
+    monkeypatch.setattr(reporterzy, "czy_twarz", lambda plik: True)

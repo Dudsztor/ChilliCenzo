@@ -109,8 +109,10 @@ def test_reporter_zaszyfrowany(tmp_path):
     sciezka = reporterzy.pliki_reportera(reporter, folder)[0]
     assert szyfrowanie.czy_zaszyfrowany(sciezka)
     assert b"Nowak" not in (folder / reporterzy.NAZWA_LISTY).read_bytes()
-    kopia, czy_kopia = magazyn.odszyfruj_sciezke(sciezka, folder)
-    assert czy_kopia and kopia.read_bytes() == jawne
+    # zdjecie czytamy w pamieci, bez jawnej kopii na dysku (zwykly plik tez da sie tak wczytac)
+    assert szyfrowanie.wczytaj_bajty(sciezka) == jawne
+    assert szyfrowanie.wczytaj_bajty(zdjecie) == jawne
+    assert not (folder / magazyn.FOLDER_TYMCZASOWY).exists()
 
 
 # film w magazynie jest zaszyfrowany, a jawne kopie znikaja po czyszczeniu
@@ -125,6 +127,166 @@ def test_film_w_magazynie_zaszyfrowany(film_h264, tmp_path):
     assert kopia.read_bytes() == film_h264.read_bytes()
     magazyn.wyczysc_tymczasowe(folder)
     assert not kopia.exists()
+
+
+# ---------- jawna tresc bez kopii na dysku ----------
+
+MB = szyfrowanie.ROZMIAR_KAWALKA
+
+
+def zaszyfrowany(tmp_path, jawne, nazwa="plik.mp4"):
+    (tmp_path / "jawny.bin").write_bytes(jawne)
+    szyfrowanie.zaszyfruj_plik(tmp_path / "jawny.bin", tmp_path / nazwa)
+    return tmp_path / nazwa
+
+
+# dowolny fragment zaszyfrowanego pliku czytamy bez odszyfrowywania calosci, tez na granicach kawalkow
+@pytest.mark.parametrize("rozmiar", [0, 1, MB - 1, MB, MB + 1, 2 * MB, 2 * MB + 12345])
+def test_czytnik_dowolny_fragment(tmp_path, rozmiar):
+    jawne = os.urandom(rozmiar)
+    czytnik = szyfrowanie.CzytnikZaszyfrowanego(zaszyfrowany(tmp_path, jawne))
+    assert czytnik.rozmiar == rozmiar
+    assert czytnik.czytaj(0, rozmiar + 100) == jawne
+    for poczatek, dlugosc in [(0, 10), (MB - 5, 10), (MB, 1), (2 * MB - 1, 2), (rozmiar - 3, 100), (rozmiar, 5)]:
+        poczatek = max(0, poczatek)
+        assert czytnik.czytaj(poczatek, dlugosc) == jawne[poczatek:poczatek + dlugosc]
+
+
+# plik uciety (tez rowno na granicy kawalka), zmieniony albo niezaszyfrowany nie da sie przeczytac
+def test_czytnik_zepsuty_plik(tmp_path):
+    plik = zaszyfrowany(tmp_path, os.urandom(2 * MB + 500))
+    bajty = plik.read_bytes()
+
+    # bez ostatniego kawalka: przedostatni nie jest oznaczony jako ostatni
+    plik.write_bytes(bajty[:len(szyfrowanie.MAGIA) + 2 * szyfrowanie.ROZMIAR_REKORDU])
+    with pytest.raises(szyfrowanie.BladSzyfrowania):
+        szyfrowanie.CzytnikZaszyfrowanego(plik).czytaj(MB, 10)
+    plik.write_bytes(bajty[:-520])
+    with pytest.raises(szyfrowanie.BladSzyfrowania):
+        szyfrowanie.CzytnikZaszyfrowanego(plik).czytaj(2 * MB, 10)
+
+    # zmieniony jeden bajt w drugim kawalku: pierwszy sie czyta, drugi nie
+    zmienione = bytearray(bajty)
+    zmienione[len(szyfrowanie.MAGIA) + szyfrowanie.ROZMIAR_REKORDU + 100] ^= 1
+    plik.write_bytes(zmienione)
+    czytnik = szyfrowanie.CzytnikZaszyfrowanego(plik)
+    assert len(czytnik.czytaj(0, 10)) == 10
+    with pytest.raises(szyfrowanie.BladSzyfrowania):
+        czytnik.czytaj(MB + 5, 10)
+
+    with pytest.raises(szyfrowanie.BladSzyfrowania):
+        szyfrowanie.CzytnikZaszyfrowanego(tmp_path / "jawny.bin")
+
+
+def pobierz(adres, zakres=None, metoda="GET"):
+    import urllib.error
+    import urllib.request
+    zapytanie = urllib.request.Request(adres, method=metoda, headers={"Range": zakres} if zakres else {})
+    try:
+        with urllib.request.urlopen(zapytanie, timeout=10) as odpowiedz:
+            return odpowiedz.status, odpowiedz.read(), odpowiedz.headers
+    except urllib.error.HTTPError as blad:
+        return blad.code, b"", blad.headers
+
+
+# lokalny serwer oddaje jawna tresc (cala i zakresy), tylko pod adresem z tokenem i tylko do cofniecia
+def test_serwer_plikow(tmp_path):
+    from urllib.parse import urlsplit
+    from chillicenzo.dane import serwer_plikow
+    jawne = os.urandom(MB + 4321)
+    adres = serwer_plikow.wystaw(zaszyfrowany(tmp_path, jawne))
+    try:
+        assert urlsplit(adres).hostname == "127.0.0.1" and adres.endswith(".mp4")
+        # serwer slucha tylko na 127.0.0.1
+        assert serwer_plikow.stan["serwer"].server_address[0] == "127.0.0.1"
+
+        kod, tresc, naglowki = pobierz(adres)
+        assert kod == 200 and tresc == jawne and naglowki["Accept-Ranges"] == "bytes"
+        kod, tresc, naglowki = pobierz(adres, metoda="HEAD")
+        assert kod == 200 and tresc == b"" and int(naglowki["Content-Length"]) == len(jawne)
+
+        kod, tresc, naglowki = pobierz(adres, "bytes=1048570-1048585")
+        assert kod == 206 and tresc == jawne[1048570:1048586]
+        assert naglowki["Content-Range"] == f"bytes 1048570-1048585/{len(jawne)}"
+        assert pobierz(adres, f"bytes={MB}-")[1] == jawne[MB:]
+        assert pobierz(adres, "bytes=-100")[1] == jawne[-100:]
+        assert pobierz(adres, f"bytes={len(jawne)}-")[0] == 416
+
+        # bez tokenu (albo ze zlym) nic nie ma, listy plikow tez nie
+        baza = adres.rsplit("/", 1)[0]
+        assert pobierz(baza + "/")[0] == 404
+        assert pobierz(baza + "/plik.mp4")[0] == 404
+        assert pobierz(baza + "/" + "0" * 64 + ".mp4")[0] == 404
+    finally:
+        serwer_plikow.cofnij(adres)
+    # po cofnieciu adres przestaje dzialac
+    assert pobierz(adres)[0] == 404
+
+
+# przetwarzanie dostaje oryginal i MP3 jako lokalne adresy, a zdjecia reportera zaszyfrowane:
+# w czasie przetwarzania na dysku nie ma zadnej jawnej kopii
+@wymaga_ffmpeg
+def test_zadanie_bez_jawnych_kopii(film_h264, tmp_path, monkeypatch):
+    import cv2
+    import numpy as np
+    folder = tmp_path / "magazyn"
+    cv2.imwrite(str(tmp_path / "anna.jpg"), np.zeros((10, 10, 3), np.uint8))
+    reporter = reporterzy.dodaj_reportera("Anna Nowak", [tmp_path / "anna.jpg"], folder)
+    zdjecia = [str(p) for p in reporterzy.pliki_reportera(reporter, folder)]
+    mp3 = zrob_mp3(tmp_path / "glos.mp3", 1)
+    ustawienia = UstawieniaZadania(zdjecia_reportera=zdjecia)
+    film = zadania.utworz_zadanie(film_h264, ustawienia, folder, sciezka_mp3=mp3)
+    widziane = {}
+
+    def atrapa(wejscie, wyjscie, ustawienia, zdjecia_reportera, postep, sciezka_dzwieku):
+        widziane["adresy"] = [wejscie, sciezka_dzwieku]
+        assert pobierz(wejscie)[1] == film_h264.read_bytes()
+        assert pobierz(sciezka_dzwieku)[1] == mp3.read_bytes()
+        assert odczytaj_film(wejscie)["kodek"] == "h264"
+        assert zdjecia_reportera == zdjecia and all(szyfrowanie.czy_zaszyfrowany(z) for z in zdjecia_reportera)
+        # folder tymczasowy jest pusty (wynik dopiero powstanie)
+        assert list((folder / magazyn.FOLDER_TYMCZASOWY).iterdir()) == []
+        wyjscie.write_bytes(b"wynik")
+        return {"zamaskowane_twarze": 0, "klatki_z_tekstem": 0, "wyciszenia": 0, "wyciszone": [],
+                "usuniete_slowa": 0, "klatki": 1}
+
+    monkeypatch.setattr(zadania, "przetworz_film", atrapa)
+    film = zadania.przetworz_zadanie(film, ustawienia, folder=folder)
+
+    assert film["status"] == STATUS_DO_AKCEPTACJI
+    assert list((folder / magazyn.FOLDER_TYMCZASOWY).iterdir()) == []
+    # po przetwarzaniu adresy juz nie dzialaja
+    assert [pobierz(adres)[0] for adres in widziane["adresy"]] == [404, 404]
+
+
+# pliki tymczasowe programu leza w folderze uzytkownika, a nie w magazynie; sprzatanie czysci tez dawne miejsce
+def test_folder_tymczasowy_i_sprzatanie(tmp_path, monkeypatch):
+    from chillicenzo.dane import serwer_plikow
+    assert magazyn.folder_tymczasowy(tmp_path) == tmp_path / magazyn.FOLDER_TYMCZASOWY
+    assert magazyn.FOLDER_MAGAZYNU not in magazyn.folder_tymczasowy().parents
+
+    nowy = tmp_path / "uzytkownik" / "tymczasowe"
+    monkeypatch.setattr(magazyn, "FOLDER_MAGAZYNU", tmp_path / "magazyn")
+    monkeypatch.setattr(magazyn, "FOLDER_TYMCZASOWY_UZYTKOWNIKA", nowy)
+    stary = tmp_path / "magazyn" / magazyn.FOLDER_TYMCZASOWY
+    # folder powstaje od razu, a sciezka jest prawdziwym polozeniem na dysku (widocznym tez dla ffmpeg)
+    assert magazyn.folder_tymczasowy(tmp_path / "magazyn") == nowy and nowy.is_dir()
+    for miejsce in [nowy, stary]:
+        miejsce.mkdir(parents=True, exist_ok=True)
+        (miejsce / "jawny.mp4").write_bytes(b"x")
+    adres = serwer_plikow.wystaw(zaszyfrowany(tmp_path, b"abc"))
+
+    magazyn.sprzatnij_na_koniec(tmp_path / "magazyn")
+
+    assert list(nowy.iterdir()) == [] and list(stary.iterdir()) == []
+    # serwer wylaczony: adres nie odpowiada wcale
+    import urllib.error
+    with pytest.raises(urllib.error.URLError):
+        pobierz(adres)
+    # nastepne wystawienie uruchamia serwer od nowa
+    adres = serwer_plikow.wystaw(tmp_path / "plik.mp4")
+    assert pobierz(adres)[1] == b"abc"
+    serwer_plikow.cofnij(adres)
 
 
 # ---------- retencja ----------

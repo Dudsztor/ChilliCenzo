@@ -43,3 +43,36 @@ def test_spozniona_analiza_podnosi_opoznienie():
     assert abs(zegar.teraz - (110.0 + TempoWyjscia.MARGINES_S)) < 1e-9
     tempo.czekaj(3.5)
     assert abs(zegar.teraz - (110.5 + TempoWyjscia.MARGINES_S)) < 1e-9
+
+
+# obraz, ktory czeka na dzwiek: do tej chwili strumienia w miejsce dzwieku idzie cisza
+def test_obraz_czeka_do():
+    zegar = Zegar()
+    tempo = TempoWyjscia(5.0, zegar=zegar, spij=zegar.spij)
+    assert tempo.obraz_czeka_do(3.0) == 0.0  # obrazu jeszcze nie bylo
+    for sekunda in range(1, 6):  # obraz do chwili 1, 2, ... 5 s o 101, 102, ... 105
+        zegar.teraz = 100.0 + sekunda
+        tempo.obraz(float(sekunda))
+    assert tempo.obraz_czeka_do(3.0) == 2.0  # o 105 trzy sekundy czeka obraz do chwili 2 s
+    assert tempo.obraz_czeka_do(8.0) == 0.0
+    # zrodlo stoi (obrazu nie przybywa): granica dochodzi do ostatniej klatki i dalej nie rosnie
+    zegar.teraz = 200.0
+    assert tempo.obraz_czeka_do(3.0) == 5.0
+    assert tempo.kiedy_obraz(2.5) == 103.0
+    assert tempo.kiedy_obraz(5.5) is None
+
+
+# opoznienie dzwieku, ktore uroslo po spoznieniach, nie trzyma obrazu dluzej niz limit
+def test_gotowy_dzwiek_nie_trzyma_obrazu():
+    zegar = Zegar()
+    tempo = TempoWyjscia(5.0, zegar=zegar, spij=zegar.spij)
+    tempo.przyszlo(0.0)  # chwila 0 o 100
+    tempo.opoznienie_s = 20.0  # po kilku spoznieniach
+    zegar.teraz = 101.0
+    tempo.obraz(1.0)  # obraz z chwili 1 s czeka od 101
+    tempo.czekaj(1.0, 6.0)  # bez limitu wyszloby o 121
+    assert abs(zegar.teraz - 107.0) < 1e-9
+    assert abs(tempo.opoznienie_s - 6.0) < 1e-9
+    # obraz jeszcze nie doszedl do tej chwili: zwykle tempo
+    tempo.czekaj(2.0, 6.0)
+    assert abs(zegar.teraz - 108.0) < 1e-9

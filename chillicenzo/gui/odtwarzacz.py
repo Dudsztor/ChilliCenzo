@@ -1,15 +1,19 @@
 # odtwarzacz filmow z magazynu (wspolny dla zakladek "Do akceptacji", "Zaakceptowane" i "Archiwum")
-# pliki w magazynie sa zaszyfrowane, wiec na czas ogladania odszyfrowujemy kopie do folderu tymczasowego
-# i usuwamy ja zaraz po zatrzymaniu (zmiana filmu, wyjscie z zakladki)
+# pliki w magazynie sa zaszyfrowane; odtwarzacz czyta film z lokalnego adresu http://127.0.0.1:...,
+# pod ktorym program odszyfrowuje go w locie (dane/serwer_plikow.py), wiec jawna kopia nie trafia na dysk
+# adres przestaje dzialac zaraz po zatrzymaniu (zmiana filmu, wyjscie z zakladki)
 #
 # odtwarzacz Qt nie umie H.265 (Qt ma FFmpeg bez tego kodeka), a wiekszosc oryginalow jest w H.265,
-# wiec takie filmy przed ogladaniem zamieniamy na H.264 systemowym ffmpeg (tylko kopia do podgladu)
+# wiec takie filmy przed ogladaniem zamieniamy na H.264 systemowym ffmpeg; podglad szyfrujemy od razu,
+# prosto z wyjscia ffmpeg, i tez ogladamy przez lokalny adres (plik podgladu usuwamy po zatrzymaniu)
 # wszystko to robi osobny watek, zeby okno nie zamarzalo
 #
 # klawiatura (fokus w odtwarzaczu): K albo Spacja na suwaku = odtworz/pauza, strzalki = 5 s,
 # PageUp/PageDown = 30 s, Home/End = poczatek/koniec, M = wycisz, Alt+O = odtworz/pauza, Alt+W = wycisz
 
 import subprocess
+import tempfile
+import uuid
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, Qt, QThread, QUrl, Signal
@@ -18,7 +22,7 @@ from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QSlider, QVBoxLayout, QWidget
 
-from chillicenzo.dane import magazyn
+from chillicenzo.dane import magazyn, serwer_plikow, szyfrowanie
 from chillicenzo.gui.dostepnosc import oglos
 from chillicenzo.potoki.ffmpeg import BladFilmu, odczytaj_film, polecenie_podgladu
 
@@ -38,50 +42,60 @@ def na_czas(ms):
     return f"{minuty}:{sekundy:02d}"
 
 
-# przygotowanie filmu do ogladania: odszyfrowanie i (jak trzeba) zamiana na H.264
+# przygotowanie filmu do ogladania: adres jawnej tresci i (jak trzeba) zamiana na H.264
 # nr = numer prosby, zeby odtwarzacz wiedzial, czy wynik jest jeszcze aktualny
 class WatekPodgladu(QThread):
-    gotowe = Signal(int, str)  # nr, sciezka jawnej kopii
+    # nr, adres do odtwarzania, zaszyfrowany plik podgladu ("" = gramy prosto z magazynu), dlugosc filmu (ms)
+    gotowe = Signal(int, str, str, int)
     blad = Signal(int, str)  # nr, opis bledu
     zamiana = Signal(int)  # nr, film trzeba zamienic na H.264 (to chwile trwa)
 
-    def __init__(self, nr, nazwa_pliku):
+    def __init__(self, nr, nazwa_pliku, folder=magazyn.FOLDER_MAGAZYNU):
         super().__init__()
         self.nr = nr
         self.nazwa_pliku = nazwa_pliku
+        self.folder = folder
         self.proces = None
         self.przerwany = False
 
     def run(self):
-        kopia = None
+        adres = None
         podglad = None
         try:
-            kopia = magazyn.odszyfruj_kopie(self.nazwa_pliku)
-            info = odczytaj_film(kopia)
+            adres = magazyn.wystaw(self.nazwa_pliku, self.folder)
+            info = odczytaj_film(adres)
+            dlugosc_ms = int((info["dlugosc"] or 0) * 1000)
             if info["kodek"] in KODEKI_QT:
-                self.gotowe.emit(self.nr, str(kopia))
+                self.gotowe.emit(self.nr, adres, "", dlugosc_ms)
                 return
 
             self.zamiana.emit(self.nr)
-            podglad = kopia.with_name(kopia.stem + "_podglad.mp4")
-            polecenie = polecenie_podgladu(kopia, podglad, info["szerokosc"], info["wysokosc"])
-            self.proces = subprocess.Popen(polecenie, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-            # przerwij() moglo przyjsc zanim proces ruszyl
-            if self.przerwany:
-                self.proces.kill()
-            _, bledy = self.proces.communicate()
-            magazyn.usun_kopie(kopia)
-            kopia = None
+            podglad = magazyn.folder_tymczasowy(self.folder) / (uuid.uuid4().hex + "_podglad.mp4")
+            podglad.parent.mkdir(parents=True, exist_ok=True)
+            polecenie = polecenie_podgladu(adres, None, info["szerokosc"], info["wysokosc"])
+            # bledy ffmpeg do pliku w pamieci systemu (rura moglaby sie zapchac, bo czytamy tylko wyjscie)
+            with tempfile.TemporaryFile() as bledy:
+                self.proces = subprocess.Popen(polecenie, stdout=subprocess.PIPE, stderr=bledy)
+                # przerwij() moglo przyjsc zanim proces ruszyl
+                if self.przerwany:
+                    self.proces.kill()
+                # podglad szyfrujemy prosto z wyjscia ffmpeg, jawny nie trafia na dysk
+                with self.proces.stdout, open(podglad, "wb") as wyjscie:
+                    szyfrowanie.szyfruj_strumien(self.proces.stdout, wyjscie)
+                kod = self.proces.wait()
+                bledy.seek(0)
+                tekst = bledy.read().decode("utf-8", errors="replace").strip()[-300:]
+            magazyn.cofnij(adres)
+            adres = None
             if self.przerwany:
                 magazyn.usun_kopie(podglad)
                 return
-            if self.proces.returncode != 0:
-                magazyn.usun_kopie(podglad)
-                tekst = bledy.decode("utf-8", errors="replace").strip()[-300:]
+            if kod != 0:
                 raise BladFilmu("Nie udało się przygotować podglądu: " + tekst)
-            self.gotowe.emit(self.nr, str(podglad))
+            self.gotowe.emit(self.nr, serwer_plikow.wystaw(podglad), str(podglad), dlugosc_ms)
         except Exception as blad:
-            magazyn.usun_kopie(kopia)
+            magazyn.cofnij(adres)
+            magazyn.usun_kopie(podglad)
             self.blad.emit(self.nr, str(blad))
 
     # przerwanie zamiany (zmiana filmu albo wyjscie z zakladki)
@@ -94,7 +108,10 @@ class WatekPodgladu(QThread):
 class Odtwarzacz(QWidget):
     def __init__(self, opis="Podgląd filmu"):
         super().__init__()
-        self.kopia = None  # jawna kopia filmu, ktory teraz gra
+        self.adres = None  # lokalny adres jawnej tresci filmu, ktory teraz gra
+        self.podglad = None  # zaszyfrowany plik podgladu H.264 (tylko dla filmow H.265)
+        # dlugosc z ffprobe: dla fragmentowanego MP4 (podglad, nagranie strumienia) Qt podaje 0
+        self.dlugosc_ms = 0
         self.plik = None  # nazwa tego filmu w magazynie
         self.nr = 0  # numer ostatniej prosby o film (starsze wyniki z watkow wyrzucamy)
         self.watki = []  # watki, ktore jeszcze przygotowuja film
@@ -185,7 +202,7 @@ class Odtwarzacz(QWidget):
             return
 
         self.plik = nazwa_pliku
-        self.napis_stanu.setText("Odszyfrowywanie filmu…")
+        self.napis_stanu.setText("Otwieranie filmu…")
         watek = WatekPodgladu(self.nr, nazwa_pliku)
         watek.gotowe.connect(self.film_gotowy)
         watek.blad.connect(self.blad_przygotowania)
@@ -198,14 +215,18 @@ class Odtwarzacz(QWidget):
         if nr == self.nr:
             self.napis_stanu.setText("Przygotowanie podglądu (film H.265 zamieniamy na H.264)…")
 
-    def film_gotowy(self, nr, sciezka):
-        # wynik dla filmu, ktorego juz nie ogladamy: od razu usuwamy kopie
+    def film_gotowy(self, nr, adres, podglad, dlugosc_ms):
+        # wynik dla filmu, ktorego juz nie ogladamy: od razu cofamy adres i usuwamy podglad
         if nr != self.nr:
-            magazyn.usun_kopie(sciezka)
+            magazyn.cofnij(adres)
+            magazyn.usun_kopie(podglad or None)
             return
-        self.kopia = Path(sciezka)
+        self.adres = adres
+        self.podglad = Path(podglad) if podglad else None
+        self.dlugosc_ms = dlugosc_ms
         self.napis_stanu.setText("")
-        self.odtwarzacz.setSource(QUrl.fromLocalFile(sciezka))
+        self.suwak.setRange(0, dlugosc_ms)
+        self.odtwarzacz.setSource(QUrl(adres))
         self.przycisk_odtworz.setEnabled(True)
         self.suwak.setEnabled(True)
         if self.graj_po_wczytaniu:
@@ -235,13 +256,12 @@ class Odtwarzacz(QWidget):
             self.napis_stanu.setText("Błąd odtwarzania: " + tekst)
             oglos(self.napis_stanu, self.napis_stanu.text(), pilne=True)
 
-    # zatrzymanie i usuniecie jawnej kopii, przygotowywany film tez przerywamy
+    # zatrzymanie, cofniecie adresu jawnej tresci i usuniecie podgladu, przygotowywany film tez przerywamy
     def zatrzymaj(self):
         self.nr += 1
         for watek in self.watki:
             watek.przerwij()
         self.odtwarzacz.stop()
-        # najpierw odpinamy plik od odtwarzacza, inaczej Windows nie pozwoli go usunac
         self.odtwarzacz.setSource(QUrl())
         self.suwak.setValue(0)
         self.napis_czasu.setText("0:00 / 0:00")
@@ -250,9 +270,11 @@ class Odtwarzacz(QWidget):
         self.suwak.setEnabled(False)
         self.ostatnia_sekunda = None
         self.graj_po_wczytaniu = False
-        if self.kopia is not None:
-            magazyn.usun_kopie(self.kopia)
-            self.kopia = None
+        magazyn.cofnij(self.adres)
+        self.adres = None
+        magazyn.usun_kopie(self.podglad)
+        self.podglad = None
+        self.dlugosc_ms = 0
         self.plik = None
 
     def odtworz_pauza(self):
@@ -300,7 +322,7 @@ class Odtwarzacz(QWidget):
             self.suwak.blockSignals(True)  # zmiana z odtwarzacza to nie akcja uzytkownika
             self.suwak.setValue(ms)
             self.suwak.blockSignals(False)
-        czas = f"{na_czas(ms)} / {na_czas(self.odtwarzacz.duration())}"
+        czas = f"{na_czas(ms)} / {na_czas(self.odtwarzacz.duration() or self.dlugosc_ms)}"
         self.napis_czasu.setText(czas)
         # opis dla czytnika ekranu ("1:05 z 4:30") zmieniamy raz na sekunde, a nie przy kazdej klatce
         if ms // 1000 != self.ostatnia_sekunda:
@@ -308,9 +330,9 @@ class Odtwarzacz(QWidget):
             self.suwak.setAccessibleDescription(czas.replace(" / ", " z ") + ". " + POMOC_SUWAKA)
 
     def zmiana_dlugosci(self, ms):
-        self.suwak.setRange(0, ms)
+        self.suwak.setRange(0, ms or self.dlugosc_ms)
 
-    # po wyjsciu z zakladki (albo zamknieciu okna) zatrzymujemy film, usuwamy kopie
+    # po wyjsciu z zakladki (albo zamknieciu okna) zatrzymujemy film, cofamy adres
     # i czekamy na watki (zamiane juz przerwalismy, wiec koncza sie od razu po odszyfrowaniu)
     def hideEvent(self, event):
         self.zatrzymaj()
