@@ -124,12 +124,82 @@ class BrakDetektora(Exception):
 # 3 zamiast 2 sprawdzalismy (film 1080p): caly film 63 zamiast 65,5 s, ale odkrytych twarzy 1,9% zamiast 0,7%
 # (nowa osoba w kadrze czeka na wykrycie o klatke dluzej), wiec zostaje 2
 CO_ILE_KLATEK = int(os.environ.get("CHILLICENZO_TWARZE_CO_ILE") or "2")
-# dluzszy bok obrazu do wykrywania twarzy, tak jak w modelu (det_size 800x800)
+# dluzszy bok obrazu do wykrywania twarzy (RetinaFace, det_size 800x800)
 BOK_WYKRYWANIA = 800
 # na ile kratek dzielimy krotszy bok ramki twarzy przy pikselizacji
 # model mial kratke stala 12 px, wiec twarz blisko kamery (np. 1000 px w 4K) miala ok. 80 kratek i byla
 # calkiem rozpoznawalna; teraz kratka rosnie razem z twarza, a sama twarz (ramka ma zapas 25%) ma ok. 5 kratek
 KRATKI_TWARZY = 8
+
+
+# --- rozmycie wstecz ---
+# twarz, ktora dopiero wjezdza w kadr (ruch kamery albo osoba wchodzi z boku), model wykrywa dopiero,
+# gdy widac jej wiekszosc; przez kilka klatek przed pierwszym wykryciem byla juz czesciowo widoczna
+# (np. usta, nos i okulary przy gornej krawedzi) i zostawala bez rozmycia
+# dlatego ramki klatek oddajemy z opoznieniem: nowa twarz rozmazujemy tez na klatkach sprzed wykrycia,
+# w miejscu cofnietym o ruch kamery; ile sekund filmu czeka (tryb na zywo ma na to zapas opoznienia)
+SEKUNDY_WSTECZ = 0.4
+# ramke cofnieta w czasie powiekszamy o te czesc jej boku na kazda klatke wstecz (wlasny ruch osoby)
+ZAPAS_WSTECZ = 0.04
+# ramka blizej krawedzi kadru niz ta czesc jej boku siega na klatkach wstecz do samej krawedzi
+# (twarz wjezdzajaca w kadr byla wczesniej jeszcze blizej krawedzi)
+BLISKO_KRAWEDZI = 0.5
+
+
+class RamkiWstecz:
+    def __init__(self, fps, szerokosc, wysokosc, sekundy=SEKUNDY_WSTECZ):
+        # najwyzej 12 klatek: broker ma 32 miejsca na klatki, a tekst trzyma ich do 26
+        self.ile = max(1, min(12, round(fps * sekundy)))
+        self.szerokosc = szerokosc
+        self.wysokosc = wysokosc
+        self.czekajace = []  # [nr, dane, ramki, (dx, dy) obrazu wzgledem poprzedniej klatki]
+        self.znane = set()
+
+    # ramki = lista (numer toru, (x1, y1, x2, y2)) twarzy do rozmycia w tej klatce
+    # przesuniecie = (dx, dy) obrazu wzgledem poprzedniej klatki (ruch kamery)
+    # zwraca liste (nr, dane, lista ramek) klatek, ktore juz mozna oddac
+    def dodaj(self, nr, dane, ramki, przesuniecie=(0.0, 0.0)):
+        for tor, ramka in ramki:
+            if tor in self.znane:
+                continue
+            self.znane.add(tor)
+            self.cofnij(ramka, przesuniecie)
+        self.czekajace.append([nr, dane, [tuple(ramka) for _, ramka in ramki], przesuniecie])
+        gotowe = []
+        while len(self.czekajace) > self.ile:
+            gotowe.append(tuple(self.czekajace.pop(0)[:3]))
+        return gotowe
+
+    # dopisanie nowej twarzy do czekajacych klatek, od najnowszej do najstarszej
+    def cofnij(self, ramka, przesuniecie):
+        x1, y1, x2, y2 = [float(liczba) for liczba in ramka]
+        szer, wys = x2 - x1, y2 - y1
+        if szer <= 0 or wys <= 0:
+            return
+        dx, dy = przesuniecie
+        for klatka in reversed(self.czekajace):
+            x1, y1, x2, y2 = x1 - dx, y1 - dy, x2 - dx, y2 - dy
+            x1, y1, x2, y2 = x1 - ZAPAS_WSTECZ * szer, y1 - ZAPAS_WSTECZ * wys, x2 + ZAPAS_WSTECZ * szer, y2 + ZAPAS_WSTECZ * wys
+            a, b, c, d = x1, y1, x2, y2
+            if a < BLISKO_KRAWEDZI * szer:
+                a = 0
+            if b < BLISKO_KRAWEDZI * wys:
+                b = 0
+            if c > self.szerokosc - BLISKO_KRAWEDZI * szer:
+                c = self.szerokosc
+            if d > self.wysokosc - BLISKO_KRAWEDZI * wys:
+                d = self.wysokosc
+            a, b = max(0, int(a)), max(0, int(b))
+            c, d = min(self.szerokosc, int(c)), min(self.wysokosc, int(d))
+            if c > a and d > b:
+                klatka[2].append((a, b, c, d))
+            dx, dy = klatka[3]
+
+    # koniec filmu: reszta czekajacych klatek
+    def zakoncz(self):
+        gotowe = [tuple(klatka[:3]) for klatka in self.czekajace]
+        self.czekajace = []
+        return gotowe
 
 
 # pikselizacja twarzy: wycinek zmniejszamy do kilku kratek i powiekszamy z powrotem
@@ -238,7 +308,7 @@ def wykrywanie_z_blokada(model):
     return opakowane
 
 
-# wczytanie modelu (pierwszy raz pobiera buffalo_l, ok. 280 MB)
+# wczytanie modeli (pierwszy raz pobiera RetinaFace, ok. 12,5 MB, i buffalo_l, ok. 280 MB)
 def zrob_silnik(gpu_id=None, co_ile=None):
     try:
         from chillicenzo.potoki.wideo.face_censor_engine import FaceCensorEngine

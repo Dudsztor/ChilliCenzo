@@ -227,6 +227,27 @@ def czy_zmniejszyc_w_producencie(szer, wys, docelowa):
     return abs(szer_doc / wys_doc - szer / wys) < 0.01
 
 
+# najdluzszy bok obrazu, na ktorym szukamy tekstu: to samo co MAKS_BOK w potoki/wideo/tekst.py
+# (tamten modul wczytuje OpenCV i modele, wiec tutaj go nie importujemy; rownosc pilnuje test)
+BOK_TEKSTU = 1920
+
+
+# rozmiar klatek, na ktorych liczy caly potok, gdy wynik ma byc mniejszy niz oryginal
+# zwraca (szer, wys, czy koder ma jeszcze skalowac do rozmiaru docelowego)
+# bez tekstu zmniejszamy od razu do rozmiaru wyniku; z tekstem nie schodzimy ponizej MAKS_BOK (1920),
+# bo drobne napisy (grzbiety ksiazek, tabliczki) po zmniejszeniu do 720p sa nie do wykrycia i zostawaly
+# nierozmazane, choc w wyniku dalo sie je przeczytac - ten sam film zapisany w 4K mial je rozmazane
+def rozmiar_potoku(szer, wys, docelowa, z_tekstem):
+    if not czy_zmniejszyc_w_producencie(szer, wys, docelowa):
+        return szer, wys, True
+    if not z_tekstem or max(docelowa) >= BOK_TEKSTU:
+        return docelowa[0], docelowa[1], False
+    if max(szer, wys) <= BOK_TEKSTU:
+        return szer, wys, True
+    skala = BOK_TEKSTU / max(szer, wys)
+    return round(szer * skala / 2) * 2, round(wys * skala / 2) * 2, True
+
+
 # do ilu sekund przycinamy wynik (None = bez przycinania)
 # film z pliku: nigdy dluzej niz limit wgrywania (30 min), nawet jak metadane pliku podaja krotszy czas,
 #   a plik ma naprawde wiecej (spreparowany albo uszkodzony kontener) - przycina juz nadajnik w producencie
@@ -278,9 +299,9 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
     # mniejszy wynik niz oryginal: zmniejsza juz producent, wiec caly potok liczy mniejsze klatki
     # (film 4K zapisywany w 1080p to 4 razy mniej danych na kazdym etapie, a ramki i tak trafiaja w wynik)
     skaluj_w_koderze = ustawienia.rozdzielczosc_wyjscia is not None
-    if skaluj_w_koderze and czy_zmniejszyc_w_producencie(szer, wys, ustawienia.rozdzielczosc_wyjscia):
-        szer, wys = ustawienia.rozdzielczosc_wyjscia
-        skaluj_w_koderze = False
+    if skaluj_w_koderze:
+        szer, wys, skaluj_w_koderze = rozmiar_potoku(szer, wys, ustawienia.rozdzielczosc_wyjscia,
+                                                     ustawienia.rozmazuj_tekst)
     fps = min(fps_raw, MAKS_FPS)
     dlugosc = dlugosc_wyniku(dlugosc_filmu, rtsp_url is None, sciezka_dzwieku)
     zrodlo_dzwieku = sciezka_dzwieku if sciezka_dzwieku is not None else zrodlo_info
