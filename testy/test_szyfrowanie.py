@@ -98,14 +98,19 @@ def test_szyfrowanie_starych_plikow(tmp_path):
 # zdjecia reportera i lista reporterow sa zaszyfrowane
 def test_reporter_zaszyfrowany(tmp_path):
     zdjecie = tmp_path / "anna.jpg"
-    zdjecie.write_bytes(b"zdjecie twarzy")
+    import cv2
+    import numpy as np
+
+    # prawdziwy (maly) obraz, bo plik, ktory nie jest zdjeciem, jest odrzucany
+    cv2.imwrite(str(zdjecie), np.zeros((10, 10, 3), np.uint8))
+    jawne = zdjecie.read_bytes()
     folder = tmp_path / "magazyn"
     reporter = reporterzy.dodaj_reportera("Anna Nowak", [zdjecie], folder)
     sciezka = reporterzy.pliki_reportera(reporter, folder)[0]
     assert szyfrowanie.czy_zaszyfrowany(sciezka)
     assert b"Nowak" not in (folder / reporterzy.NAZWA_LISTY).read_bytes()
     kopia, czy_kopia = magazyn.odszyfruj_sciezke(sciezka, folder)
-    assert czy_kopia and kopia.read_bytes() == b"zdjecie twarzy"
+    assert czy_kopia and kopia.read_bytes() == jawne
 
 
 # film w magazynie jest zaszyfrowany, a jawne kopie znikaja po czyszczeniu

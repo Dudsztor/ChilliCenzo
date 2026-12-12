@@ -165,14 +165,42 @@ def _wolny_port() -> int:
         return int(gniazdo.getsockname()[1])
 
 
+# jezyki mowy, ktore rozpoznajemy (pierwszy = domyslny), i ich nazwy w odpowiedzi whisper-server
+JEZYKI = ("pl", "en")
+NAZWY_JEZYKOW = {"polish": "pl", "english": "en"}
+
+
+def jezyk_z_odpowiedzi(dane: dict, poprzedni: str = JEZYKI[0]) -> tuple[str, bool]:
+    """Jezyk kawalka wedlug whisper-server: (kod "pl" / "en", czy serwer liczyl wlasnie w tym jezyku).
+
+    Serwer zgaduje jezyk ze wszystkich, ktore zna; jak wybral inny niz nasze dwa, bierzemy lepszy z nich
+    (wedlug language_probabilities, a bez nich jezyk poprzedniego kawalka) i kawalek trzeba policzyc jeszcze raz.
+    """
+    wykryty = str(dane.get("detected_language") or dane.get("language") or "").strip().lower()
+    wykryty = NAZWY_JEZYKOW.get(wykryty, wykryty)
+    if wykryty in JEZYKI:
+        return wykryty, True
+    szanse = dane.get("language_probabilities")
+    szanse = szanse if isinstance(szanse, dict) else {}
+    najlepszy = poprzedni if poprzedni in JEZYKI else JEZYKI[0]
+    for jezyk in JEZYKI:
+        if float(szanse.get(jezyk) or 0.0) > float(szanse.get(najlepszy) or 0.0):
+            najlepszy = jezyk
+    return najlepszy, False
+
+
 class WhisperVulkanClient:
-    """Uruchamia whisper-server.exe z Vulkanem i wysyla chunki audio przez HTTP /inference."""
+    """Uruchamia whisper-server.exe z Vulkanem i wysyla chunki audio przez HTTP /inference.
+
+    language: "pl", "en" albo "auto" (domyslnie): wtedy serwer sam wybiera jezyk kazdego kawalka,
+    a pole `jezyk` mowi, ktory z naszych dwoch wyszedl ostatnio.
+    """
 
     def __init__(
         self,
         sciezka_serwera: Path,
         sciezka_modelu: Path,
-        language: str = "pl",
+        language: str = "auto",
         beam_size: int = 1,
         temperature: float = 0.0,
         gpu_id: int | None = None,
@@ -181,6 +209,7 @@ class WhisperVulkanClient:
         self.sciezka_serwera = Path(sciezka_serwera)
         self.sciezka_modelu = Path(sciezka_modelu)
         self.language = language
+        self.jezyk = language if language in JEZYKI else JEZYKI[0]
         self.beam_size = max(1, int(beam_size))
         self.temperature = float(temperature)
         self.sample_rate = int(sample_rate)
@@ -281,6 +310,19 @@ class WhisperVulkanClient:
             raise RuntimeError("Serwer whisper-server.exe nie dziala.")
 
         wav_bajty = _pcm_na_wav_bajty(pcm, sample_rate=self.sample_rate)
+        if self.language in JEZYKI:
+            self.jezyk = self.language
+            dane = self._zapytaj(wav_bajty, self.language)
+        else:
+            dane = self._zapytaj(wav_bajty, "auto")
+            self.jezyk, policzony = jezyk_z_odpowiedzi(dane, self.jezyk)
+            # serwer wybral jezyk spoza naszych dwoch (zdarza sie na krotkim albo cichym kawalku)
+            if not policzony:
+                dane = self._zapytaj(wav_bajty, self.jezyk)
+        return parsuj_slowa_verbose_json(dane, chunk_offset_sec, word_token_cls)
+
+    def _zapytaj(self, wav_bajty: bytes, jezyk: str) -> dict:
+        """Jedno zapytanie /inference w podanym jezyku ("auto" = serwer wybiera sam), zwraca verbose_json."""
         granica = "----ChilliCenzoBoundary7e4b"
         cialo = (
             f"--{granica}\r\n"
@@ -293,6 +335,9 @@ class WhisperVulkanClient:
             f"--{granica}\r\n"
             'Content-Disposition: form-data; name="temperature"\r\n\r\n'
             f"{self.temperature}\r\n"
+            f"--{granica}\r\n"
+            'Content-Disposition: form-data; name="language"\r\n\r\n'
+            f"{jezyk}\r\n"
             f"--{granica}--\r\n"
         ).encode("utf-8")
 
@@ -311,8 +356,7 @@ class WhisperVulkanClient:
         finally:
             pol.close()
 
-        dane = json.loads(tresc)
-        return parsuj_slowa_verbose_json(dane, chunk_offset_sec, word_token_cls)
+        return json.loads(tresc)
 
     def zamknij(self) -> None:
         if self._zamkniety:

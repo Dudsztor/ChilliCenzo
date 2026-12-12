@@ -98,6 +98,7 @@ try {
     Uruchom-Krok "Instalacja paczek AI" { & $py -m pip install opencv-python insightface faster-whisper spacy }
     Uruchom-Krok "Instalacja rapidocr_onnxruntime" { & $py -m pip install --no-deps rapidocr_onnxruntime pyclipper shapely PyYAML six }
     Uruchom-Krok "Pobieranie modelu spaCy pl_core_news_lg" { & $py -m spacy download pl_core_news_lg }
+    Uruchom-Krok "Pobieranie modelu spaCy en_core_web_md" { & $py -m spacy download en_core_web_md }
 
     Write-Host "[4/6] Konfiguracja DirectML (akceleracja GPU dla twarzy i OCR)..."
     & $py -m pip uninstall -y onnxruntime onnxruntime-directml | Out-Null

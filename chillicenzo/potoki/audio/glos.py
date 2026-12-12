@@ -17,8 +17,10 @@ log = logging.getLogger(__name__)
 
 # Whisper potrzebuje dzwieku 16 kHz mono
 CZESTOTLIWOSC = 16000
-# polski model spaCy do rozpoznawania imion i nazwisk
+# mowa moze byc po polsku albo po angielsku: Whisper sam wybiera jezyk kazdego kawalka (audio_censor_engine.py)
+# modele spaCy do rozpoznawania imion, nazwisk i miejsc, po jednym na jezyk
 MODEL_SPACY = "pl_core_news_lg"
+MODEL_SPACY_EN = "en_core_web_md"
 # dokladniejsze dekodowanie na GPU (beam=5); na CPU w trybie strumieniowym beam=1 jest 2-3x szybsze
 DOKLADNOSC_WHISPERA = 5
 DOKLADNOSC_WHISPERA_CPU = int(os.environ.get("CHILLICENZO_BEAM_CPU") or "1")
@@ -38,7 +40,7 @@ def pobierz_watki_audio(watki=None):
         return max(1, int(env))
     return max(1, int(WATKI_WHISPERA))
 # margines wyciszenia z kazdej strony (sekundy), bo czasy slow z Whispera sa przyblizone
-MARGINES = 0.25
+MARGINES = 0.35
 # domyslna zakladka miedzy chunkami w trybie strumieniowym (sekundy)
 # 2 s zamiast 0,75: Whisper potrafi pominac mowe na samym koncu kawalka (dyktowany numer na granicy
 # kawalkow zniknal w calosci), a z dluzsza zakladka nastepny kawalek slyszy ja jeszcze raz w calosci;
@@ -147,6 +149,8 @@ def zrob_silnik_audio(watki=None):
     # bez modelu spaCy detektor po cichu pomija imiona i nazwiska, wiec lepiej od razu zglosic blad
     if not spacy.util.is_package(MODEL_SPACY):
         raise BrakModeluMowy(f"Brak polskiego modelu spaCy. Uruchom: python -m spacy download {MODEL_SPACY}")
+    if not spacy.util.is_package(MODEL_SPACY_EN):
+        raise BrakModeluMowy(f"Brak angielskiego modelu spaCy. Uruchom: python -m spacy download {MODEL_SPACY_EN}")
 
     backend = os.environ.get("CHILLICENZO_BACKEND_AUDIO", BACKEND_AUDIO).strip().lower()
     model_name = os.environ.get("CHILLICENZO_MODEL_WHISPER") or MODEL_WHISPERA
@@ -200,20 +204,38 @@ def zrob_silnik_audio(watki=None):
     return silnik
 
 
+# dane osobowe zwykle padaja seriami (miasto, kod pocztowy, ulica), a Whisper srodek takiej serii potrafi
+# zapisac jako belkot bez zadnej podpowiedzi (kod pocztowy miedzy miastem a ulica zostawal slyszalny),
+# wiec przerwe miedzy dwoma wyciszeniami krotsza niz tyle sekund tez wyciszamy
+MAKS_PRZERWA_DANYCH = 2.5
+
+
 # laczy nachodzace na siebie przedzialy w jeden (zeby na liscie nie bylo powtorzen)
-def polacz_przedzialy(przedzialy):
+# przerwa = laczymy tez przedzialy oddalone od siebie najwyzej o tyle sekund (razem z ta przerwa)
+def polacz_przedzialy(przedzialy, przerwa=0.0):
     wynik = []
     for p in sorted(przedzialy, key=lambda p: p["start_sec"]):
-        if wynik and p["start_sec"] <= wynik[-1]["end_sec"]:
+        if wynik and p["start_sec"] <= wynik[-1]["end_sec"] + przerwa:
             ostatni = wynik[-1]
+            # nachodzace = to samo miejsce znalezione dwa razy (zakladka kawalkow), wiec slow nie dodajemy;
+            # polaczone przez przerwe to rozne dane, wiec slowa sie sumuja
+            nachodza = p["start_sec"] <= ostatni["end_sec"]
             ostatni["end_sec"] = max(ostatni["end_sec"], p["end_sec"])
             if p["entity_type"] not in ostatni["entity_type"]:
                 ostatni["entity_type"] += "+" + p["entity_type"]
             if "slowa" in ostatni or "slowa" in p:
-                ostatni["slowa"] = max(ostatni.get("slowa", 0), p.get("slowa", 0))
+                if nachodza:
+                    ostatni["slowa"] = max(ostatni.get("slowa", 0), p.get("slowa", 0))
+                else:
+                    ostatni["slowa"] = ostatni.get("slowa", 0) + p.get("slowa", 0)
         else:
             wynik.append(dict(p))
     return wynik
+
+
+# przedzialy do wyciszenia: polaczone razem z krotkimi przerwami miedzy nimi (MAKS_PRZERWA_DANYCH)
+def polacz_serie(przedzialy):
+    return polacz_przedzialy([p for p in przedzialy if p.get("censor", True)], MAKS_PRZERWA_DANYCH)
 
 
 # ile slow wypada w przedziale (srodek slowa w srodku przedzialu), do statystyk
@@ -227,10 +249,13 @@ def ile_slow_w_przedziale(slowa, przedzial):
 
 
 # wspolna detekcja PII (spaCy + wzorce + reguly.py) na liscie slow z czasami
-def _wykryj_pii_w_slowach(silnik, slowa):
+# kawalek = slowa z jednego kawalka strumienia (liczba na brzegu kawalka dostaje zapas, patrz reguly.py)
+def _wykryj_pii_w_slowach(silnik, slowa, kawalek=False):
     start = time.time()
+    # jezyk tych slow ustawil silnik przy transkrypcji (ten sam dostaje jego detektor spaCy)
+    jezyk = getattr(silnik, "jezyk", "pl")
     przedzialy = [s.to_dict() for s in silnik._pii.detect(slowa)]
-    przedzialy += dodatkowe_dane_osobowe(slowa)
+    przedzialy += dodatkowe_dane_osobowe(slowa, jezyk, kawalek)
     przedzialy = [p for p in przedzialy if p.get("censor", True)]
 
     for p in przedzialy:
@@ -240,7 +265,7 @@ def _wykryj_pii_w_slowach(silnik, slowa):
     for p in przedzialy:
         p["slowa"] = ile_slow_w_przedziale(slowa, p)
     # tylko rodzaje, bez samych slow (to sa dane osobowe)
-    log.info("Dane osobowe w mowie: %d przedzialow (%s), szukanie %.1f s", len(przedzialy),
+    log.info("Dane osobowe w mowie (%s): %d przedzialow (%s), szukanie %.1f s", jezyk, len(przedzialy),
              ", ".join(p["entity_type"] for p in przedzialy), time.time() - start)
     return przedzialy
 
@@ -308,7 +333,7 @@ def wykryj_w_kawalku(silnik, probki, start_sec, stream_id="default", overlap_sec
               start_sec, chunk_end_sec, len(slowa), time.time() - start)
     if not slowa:
         return []
-    return _wykryj_pii_w_slowach(silnik, slowa)
+    return _wykryj_pii_w_slowach(silnik, slowa, kawalek=True)
 
 
 # filtr ffmpeg dla dzwieku: najpierw zmiana wysokosci glosu, potem maskowanie przedzialow

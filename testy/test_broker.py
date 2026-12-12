@@ -297,7 +297,7 @@ def test_mowa_wielowatkowa_i_live_rura(tmp_path):
     assert ile_przedzialow == 1
     raport = json.loads(wynik_json.read_text(encoding="utf-8"))
     assert len(raport["przedzialy"]) == 1
-    assert raport["przedzialy"][0]["slowa"] == 3
+    assert raport["przedzialy"][0]["slowa"] == 4  # trzy kawalki numeru i slowo "numer" tuz przed nim
     assert raport["sekundy"] == pytest.approx(8.0)
 
     # weryfikacja live strumienia audio: rubberband (554 Hz) przed beepem (1000 Hz)

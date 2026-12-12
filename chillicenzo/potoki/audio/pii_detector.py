@@ -88,9 +88,22 @@ _RE_ADDRESS_NR = re.compile(
     re.IGNORECASE,
 )
 
+# Adres po angielsku: numer domu + nazwa + rodzaj ulicy (np. "12 Baker Street", "5 Park Ave.")
+_RE_ADDRESS_EN = re.compile(
+    r"\b\d+[a-zA-Z]?\s+(?:[A-Za-z][A-Za-z'.]*\s+){1,3}"
+    r"(?:street|st|road|rd|avenue|ave|lane|ln|drive|dr|boulevard|blvd|square|sq|court|ct|place|pl|way|"
+    r"close|crescent|terrace|highway)\b\.?",
+    re.IGNORECASE,
+)
+
+# Brytyjski kod pocztowy (np. "SW1A 1AA"); amerykański to 5 cyfr, a takie liczby wycisza reguly.py
+_RE_POSTAL_EN = re.compile(r"\b[A-Z]{1,2}\d[A-Z\d]?\s?\d[A-Z]{2}\b")
 
 
 # ── Główna klasa ───────────────────────────────────────────────────────────────
+
+# Języki mowy, które rozpoznajemy, i model spaCy dla każdego z nich
+SPACY_MODELS = {"pl": "pl_core_news_lg", "en": "en_core_web_md"}
 
 # Domyślne typy PII — wszystkie włączone
 DEFAULT_PII_TYPES = {"PERSON", "PHONE", "PESEL", "NIP", "REGON", "ADDRESS"}
@@ -104,6 +117,8 @@ class PIIDetector:
     1. Złącza listę słów w jeden tekst z mapowaniem pozycji znakowej → timestamp.
     2. Uruchamia spaCy NER na tekście → wyciąga encje PERSON, GPE, LOC.
     3. Uruchamia wzorce regex → PHONE, PESEL, NIP, REGON, ADDRESS.
+       Wzorce (polskie i angielskie) idą zawsze, niezależnie od języka: źle rozpoznany język
+       nie może sprawić, że numer albo adres zostanie w nagraniu. Od języka zależy tylko model spaCy.
     4. Mapuje pozycje znakowe z powrotem na czas (start_sec / end_sec).
     """
 
@@ -117,35 +132,45 @@ class PIIDetector:
         """
         Args:
             pii_types:    Zbiór typów encji do cenzurowania (None = wszystkie domyślne).
-            language:     Kod języka (używany przy wyborze modelu spaCy).
-            spacy_model:  Nazwa modelu spaCy do załadowania.
+            language:     Kod języka tekstu ("pl" albo "en"), wybiera model spaCy. Silnik audio
+                          ustawia go po każdej transkrypcji (pole `language`).
+            spacy_model:  Nazwa polskiego modelu spaCy.
             padding_sec:  Dodatkowy margines w sekundach dołączany do każdej encji
                           (kompensuje niedokładność Whisper przy granicach słów).
         """
         self.pii_types = pii_types if pii_types is not None else set(DEFAULT_PII_TYPES)
         self.padding_sec = padding_sec
 
-        # Załadowanie modelu spaCy (lazy — tylko raz)
-        self._nlp = None
-        self._spacy_model = spacy_model
+        self.language = language if language in SPACY_MODELS else "pl"
+
+        # Modele spaCy (lazy — każdy tylko raz), osobny dla każdego języka
+        self._spacy_models = dict(SPACY_MODELS, pl=spacy_model)
+        self._nlp: dict = {}
 
     # ── Lazy load spaCy ───────────────────────────────────────────────────────
 
-    @property
-    def nlp(self):
-        if self._nlp is None:
+    def _load_nlp(self, language: str):
+        if language not in self._nlp:
+            nazwa = self._spacy_models[language]
             try:
                 import spacy
-                self._nlp = spacy.load(self._spacy_model)
-                logger.info("spaCy model '%s' załadowany.", self._spacy_model)
+                self._nlp[language] = spacy.load(nazwa)
+                logger.info("spaCy model '%s' załadowany.", nazwa)
             except OSError:
                 logger.error(
                     "Model spaCy '%s' nie znaleziony. "
                     "Uruchom: python -m spacy download %s",
-                    self._spacy_model, self._spacy_model,
+                    nazwa, nazwa,
                 )
-                self._nlp = None
-        return self._nlp
+                self._nlp[language] = None
+        return self._nlp[language]
+
+    @property
+    def nlp(self):
+        """Wczytuje modele wszystkich języków (rozgrzewka przed startem) i zwraca polski."""
+        for language in self._spacy_models:
+            self._load_nlp(language)
+        return self._nlp["pl"]
 
     # ── Budowanie tekstu z mapą pozycji → czas ────────────────────────────────
 
@@ -198,13 +223,14 @@ class PIIDetector:
 
     # ── spaCy NER ─────────────────────────────────────────────────────────────
 
-    # Mapowanie etykiet spaCy PL → wewnętrzne typy PII
+    # Mapowanie etykiet spaCy (PL i EN) → wewnętrzne typy PII
     _SPACY_TO_PII: dict[str, str] = {
         "persName": "PERSON",
         "PERSON":   "PERSON",
         "PER":      "PERSON",
         "GPE":      "ADDRESS",   # miejscowości
         "LOC":      "ADDRESS",   # lokalizacje
+        "FAC":      "ADDRESS",   # budynki, ulice, lotniska (model angielski)
         "placeName": "ADDRESS",
     }
 
@@ -214,10 +240,11 @@ class PIIDetector:
         char_map: list[tuple[int, int, float, float]],
     ) -> list[PIISpan]:
         spans: list[PIISpan] = []
-        if self.nlp is None:
+        nlp = self._load_nlp(self.language if self.language in self._spacy_models else "pl")
+        if nlp is None:
             return spans
 
-        doc = self.nlp(text)
+        doc = nlp(text)
         for ent in doc.ents:
             pii_type = self._SPACY_TO_PII.get(ent.label_)
             if pii_type is None or pii_type not in self.pii_types:
@@ -248,6 +275,8 @@ class PIIDetector:
         if "ADDRESS" in self.pii_types:
             patterns.append(("ADDRESS", _RE_POSTAL))
             patterns.append(("ADDRESS", _RE_ADDRESS_NR))
+            patterns.append(("ADDRESS", _RE_POSTAL_EN))
+            patterns.append(("ADDRESS", _RE_ADDRESS_EN))
 
         for pii_type, pattern in patterns:
             for m in pattern.finditer(text):

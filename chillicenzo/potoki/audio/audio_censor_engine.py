@@ -52,6 +52,27 @@ class _StreamState:
 
 # ── Główna klasa ───────────────────────────────────────────────────────────────
 
+# języki mowy, które rozpoznajemy (pierwszy = domyślny)
+JEZYKI = ("pl", "en")
+
+
+def wybierz_jezyk(prawdopodobienstwa, poprzedni: str = JEZYKI[0]) -> str:
+    """
+    Lepszy z naszych języków według Whispera.
+
+    Args:
+        prawdopodobienstwa: lista par (kod języka, prawdopodobieństwo) albo słownik; może być pusta
+                            (np. sama cisza), wtedy zostaje język poprzedniego kawałka.
+        poprzedni:          język poprzedniego kawałka (wygrywa też przy remisie).
+    """
+    szanse = dict(prawdopodobienstwa or {})
+    najlepszy = poprzedni if poprzedni in JEZYKI else JEZYKI[0]
+    for jezyk in JEZYKI:
+        if szanse.get(jezyk, 0.0) > szanse.get(najlepszy, 0.0):
+            najlepszy = jezyk
+    return najlepszy
+
+
 class AudioCensorEngine:
     """
     Silnik transkrypcji mowy i detekcji PII z izolacją stanu per stream_id.
@@ -59,7 +80,8 @@ class AudioCensorEngine:
     Parametry:
         model_size:    Rozmiar modelu Faster-Whisper ('tiny','base','small','medium').
                        Domyślnie 'small' — dobry kompromis szybkości i jakości dla PL.
-        language:      Kod języka dla Whisper (np. 'pl').
+        language:      Kod języka dla Whisper: 'pl', 'en' albo 'auto' (domyślnie) — wtedy Whisper
+                       sam wybiera polski albo angielski dla każdego kawałka dźwięku.
         pii_types:     Zbiór typów encji do cenzurowania.
         overlap_sec:   Długość zakładki między chunkami (s). Kompensuje encje na granicy.
         device:        'cpu' (zalecane — CTranslate2 nie wspiera DirectML).
@@ -71,7 +93,7 @@ class AudioCensorEngine:
     def __init__(
         self,
         model_size: str = "small",
-        language: str = "pl",
+        language: str = "auto",
         pii_types: set[str] | None = None,
         overlap_sec: float = 0.5,
         device: str = "cpu",
@@ -82,6 +104,8 @@ class AudioCensorEngine:
         transcriber=None,
     ) -> None:
         self.language = language
+        # język ostatnio rozpoznanego kawałka ("pl" albo "en"); od niego zależy model spaCy i reguły
+        self.jezyk = language if language in JEZYKI else JEZYKI[0]
         self.overlap_sec = overlap_sec
         self.beam_size = beam_size
         self.temperature = temperature
@@ -159,6 +183,7 @@ class AudioCensorEngine:
         Zwraca listę WordToken z timestampami przesuniętymi o chunk_offset_sec.
         """
         t0 = time.perf_counter()
+        poprzedni_jezyk = self.jezyk
 
         if self._transcriber is not None:
             if callable(self._transcriber):
@@ -167,16 +192,30 @@ class AudioCensorEngine:
                 words = self._transcriber.transcribe_pcm(
                     pcm, chunk_offset_sec=chunk_offset_sec, word_token_cls=WordToken
                 )
+            # zewnętrzny backend (whisper.cpp) sam wybiera język i podaje go w polu `jezyk`
+            jezyk = getattr(self._transcriber, "jezyk", None)
+            if jezyk in JEZYKI:
+                self.jezyk = jezyk
         else:
-            segments, _info = self.whisper.transcribe(
-                pcm,
-                language=self.language,
+            opcje = dict(
                 beam_size=self.beam_size,
                 temperature=self.temperature,
                 word_timestamps=True,
                 vad_filter=True,          # pomija ciszę → szybciej
                 vad_parameters={"min_silence_duration_ms": 300},
             )
+            if self.language in JEZYKI:
+                jezyk = self.language
+                segments, _info = self.whisper.transcribe(pcm, language=jezyk, **opcje)
+            else:
+                # Whisper zgaduje język ze wszystkich, które zna, a my bierzemy lepszy z naszych dwóch:
+                # krótki albo cichy kawałek potrafi „usłyszeć” np. po rosyjsku i zapisać cyrylicą
+                # (samo wykrycie języka jest tanie: segmenty liczą się dopiero przy czytaniu)
+                segments, info = self.whisper.transcribe(pcm, language=None, **opcje)
+                jezyk = wybierz_jezyk(getattr(info, "all_language_probs", None), self.jezyk)
+                if getattr(info, "language", None) != jezyk:
+                    segments, _info = self.whisper.transcribe(pcm, language=jezyk, **opcje)
+            self.jezyk = jezyk
 
             words = []
             for seg in segments:
@@ -189,11 +228,16 @@ class AudioCensorEngine:
                         end=round(w.end + chunk_offset_sec, 4),
                     ))
 
+        # w ciszy Whisper nie ma z czego zgadywać języka, więc zostaje język poprzedniego kawałka
+        if not words:
+            self.jezyk = poprzedni_jezyk
+        self._pii.language = self.jezyk
+
         elapsed = time.perf_counter() - t0
         audio_dur = len(pcm) / SAMPLE_RATE
         logger.debug(
-            "Transkrypcja %.2f s audio → %d słów w %.3f s (RTF=%.2f)",
-            audio_dur, len(words), elapsed, elapsed / max(audio_dur, 1e-6),
+            "Transkrypcja %.2f s audio (%s) → %d słów w %.3f s (RTF=%.2f)",
+            audio_dur, self.jezyk, len(words), elapsed, elapsed / max(audio_dur, 1e-6),
         )
         return words
 

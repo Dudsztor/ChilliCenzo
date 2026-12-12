@@ -61,15 +61,16 @@ Od 2026-12-02 każde zadanie przechodzi przez brokera (`zadania.przetworz_zadani
   Bez tego model wpisywałby klatkę w kwadrat 800×800 i liczył pusty czarny pas. Przy 800×448 wykrywanie trwa ok. 8 ms zamiast 14 ms, a twarze mają tę samą skalę.
 - **Zmniejszanie przed blokadą karty:** zmniejszenie (`cv2.resize`) robimy jeszcze przed wzięciem blokady karty, żeby karta nie czekała, aż procesor zmniejszy 25 MB klatki 4K. Ramki są potem przeliczane z powrotem na pełną klatkę.
 - **Wykrywanie:**
-  - model SCRFD (z paczki `buffalo_l`), próg pewności 0,30,
+  - model RetinaFace (MobileNetV2, plik `retinaface_mv2.onnx`), próg pewności 0,30,
   - wykrywanie działa **co 2. klatkę** (`detect_interval=2`),
   - pomiędzy wykryciami tracker przesuwa ramki o przewidywaną prędkość.
 - **Śledzenie:**
   - twarz jest dopasowywana do przewidzianej pozycji, gdy IoU ≥ 0,15,
   - tor bez wykrycia jest pamiętany przez `fps` wykryć (ok. 2 s), więc można go odnaleźć,
   - twarz zgubiona przez wykrywanie jest **dalej rozmazywana przez 1 s** w przewidzianym miejscu, a jej prędkość co krok spada o połowę, żeby ramka nie odjechała. Dotyczy to tylko twarzy wykrytych co najmniej 2 razy, bo pojedyncze fałszywe wykrycie wisiałoby inaczej rozmyte przez całą sekundę.
+  - **rozmycie wstecz** (`RamkiWstecz` w `twarze.py`): ramki klatek są oddawane z opóźnieniem 0,4 s (najwyżej 12 klatek). Nowa twarz jest rozmazywana także na klatkach sprzed pierwszego wykrycia, w miejscu cofniętym o ruch kamery, a ramka blisko krawędzi kadru sięga do samej krawędzi. Bez tego twarz wjeżdżająca w kadr była przez 2–3 klatki odkryta (widoczne usta, nos, okulary), bo model wykrywa ją dopiero, gdy widać jej większość.
 - **Czy to reporter:**
-  - sprawdzamy to dla nowej twarzy, a potem co 30 klatek,
+  - sprawdzamy to dla nowej twarzy; rozpoznanego reportera potem co 30 klatek, a twarz jeszcze nierozpoznaną przy każdym wykryciu (inaczej jedno nieudane porównanie zostawiało reportera zakrytego na sekundę),
   - twarz jest wycinana z klatki w **pełnej rozdzielczości** (112×112, wyrównana według punktów: oczy, nos, usta),
   - ArcFace na karcie liczy wektor 512 liczb, po jednej twarzy (DirectML zwalnia na stałe przy różnych rozmiarach wejścia),
   - podobieństwo (cosinus) ≥ 0,38 oznacza reportera, 3 nieudane sprawdzenia z rzędu oznaczają, że to już nie reporter.
@@ -122,7 +123,7 @@ Od 2026-12-02 każde zadanie przechodzi przez brokera (`zadania.przetworz_zadani
 1. **Na starcie filmu** osobny wątek dekoduje dźwięk (16 kHz mono).
 2. **Whisper:**
    - faster-whisper na karcie przez CUDA (`int8_float16`), a gdy się nie da, na procesorze (4 wątki),
-   - język polski, beam 5, czasy każdego słowa,
+   - język polski albo angielski (Whisper sam wybiera dla każdego kawałka dźwięku), beam 5, czasy każdego słowa,
    - VAD pomija ciszę dłuższą niż 300 ms,
    - 41 s dźwięku zajmuje ok. 4,5 s.
 3. **Dane osobowe w słowach:**
@@ -132,8 +133,11 @@ Od 2026-12-02 każde zadanie przechodzi przez brokera (`zadania.przetworz_zadani
      - liczby sklejone z kawałków (5 i więcej cyfr wyciszamy zawsze),
      - podpowiedzi typu „telefon”, „pesel” (także z pomyłkami Whispera),
      - „nazywam się …”,
-     - adresy e-mail.
-4. **Przedziały:** margines ±0,25 s, nachodzące na siebie są łączone.
+     - adresy e-mail,
+     - daty (liczba obok nazwy miesiąca, z rokiem), np. data urodzenia,
+     - seria dokumentu przed numerem („ABC 123456”) i podpowiedź stojąca za liczbą („… to mój kod pocztowy”),
+     - po słowach „numer”, „telefon”, „PESEL” wyciszamy też czas od tego słowa do liczby (do 2,5 s), bo Whisper gubi początek dyktowanego numeru.
+4. **Przedziały:** margines ±0,35 s, nachodzące na siebie są łączone.
 5. **Filtr:** najpierw `rubberband` (wysokość głosu = 2^(półtony/12)), potem `volume=0` w przedziałach. Wyciszenie musi być po zmianie głosu, inaczej na brzegach słychać resztki słów.
 6. **Przygotowanie dźwięku:** dźwięk po filtrze (AAC) jest przygotowywany zaraz po rozpoznaniu mowy, jeszcze w trakcie liczenia klatek. Na końcu zostaje tylko dołączenie z `-c copy` (0,1–0,2 s zamiast 1,5 s).
 7. **Wynik i logi:** w statystykach zapisujemy tylko rodzaj i czas, np. „PHONE 38.4–39.8 s”. Samych słów nie zapisujemy nigdzie.

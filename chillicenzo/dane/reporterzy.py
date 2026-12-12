@@ -15,6 +15,24 @@ NAZWA_LISTY = "reporterzy.json"
 ROZSZERZENIA_ZDJEC = [".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".bmp", ".webp"]
 
 
+# czy plik naprawde jest obrazem: samo rozszerzenie nie wystarczy, wiec probujemy go zdekodowac
+# czytamy bajty sami (np.fromfile), bo cv2.imread nie otwiera sciezek z polskimi znakami
+def czy_obraz(plik):
+    import cv2
+    import numpy as np
+
+    try:
+        dane = np.fromfile(str(plik), dtype=np.uint8)
+    except OSError:
+        return False
+    if dane.size == 0:
+        return False
+    try:
+        return cv2.imdecode(dane, cv2.IMREAD_COLOR) is not None
+    except cv2.error:
+        return False
+
+
 # wczytanie listy reporterow
 def wczytaj_reporterow(folder=FOLDER_MAGAZYNU):
     plik = Path(folder) / NAZWA_LISTY
@@ -49,6 +67,9 @@ def dodaj_reportera(nazwa, pliki, folder=FOLDER_MAGAZYNU):
     for plik in pliki:
         if Path(plik).suffix.lower() not in ROZSZERZENIA_ZDJEC:
             raise BladMagazynu(f"Plik {Path(plik).name} nie jest zdjęciem (JPG, PNG, BMP, WEBP).")
+        if not czy_obraz(plik):
+            raise BladMagazynu(f"Pliku {Path(plik).name} nie da się otworzyć jako zdjęcia. "
+                               "Jest uszkodzony albo ma złe rozszerzenie.")
 
     reporterzy = wczytaj_reporterow(folder)
     for reporter in reporterzy:

@@ -8,7 +8,7 @@ if not defined PY if exist "venv\Scripts\python.exe" set "PY=venv\Scripts\python
 if not defined PY if exist "..\venv\Scripts\python.exe" set "PY=..\venv\Scripts\python.exe"
 if not defined PY goto :instaluj
 
-"%PY%" -c "import PySide6, cv2, onnxruntime, faster_whisper, spacy" >nul 2>nul
+"%PY%" -c "import PySide6, cv2, onnxruntime, faster_whisper, spacy, pl_core_news_lg, en_core_web_md" >nul 2>nul
 if not errorlevel 1 goto :start
 
 :instaluj
