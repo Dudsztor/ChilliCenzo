@@ -14,7 +14,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from chillicenzo.dane import szyfrowanie
+from chillicenzo.dane import serwer_plikow, szyfrowanie
 from chillicenzo.kontrakty import (
     MAKS_DLUGOSC_FILMU_S, OPIS_LIMITU_DLUGOSCI, STATUS_NA_ZYWO, STATUS_OCZEKUJE, STATUS_PRZETWARZANIE,
     STATUS_ZAKONCZONY, TOLERANCJA_DLUGOSCI_S,
@@ -41,6 +41,9 @@ NAZWA_LISTY = "filmy.json"
 NAZWA_LISTY_STRUMIENI = "strumienie.json"
 NAZWA_USTAWIEN = "ustawienia.json"
 FOLDER_TYMCZASOWY = "tymczasowe"
+# jawne pliki tymczasowe (powstajacy wynik) programu trzymamy poza magazynem, w prywatnym folderze
+# uzytkownika Windows (inni uzytkownicy komputera nie maja do niego dostepu)
+FOLDER_TYMCZASOWY_UZYTKOWNIKA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "ChilliCenzo" / "tymczasowe"
 
 # pliki filmow i dzwieku w magazynie (po tym poznajemy niedokonczone pliki przy naprawie)
 ROZSZERZENIA_PLIKOW = [".mp4", ".mkv", ".mov", ".avi", ".webm", ".mp3", ".m4a"]
@@ -336,6 +339,13 @@ def zmien_strumien(id_strumienia, folder=FOLDER_MAGAZYNU, **zmiany):
     raise BladMagazynu("Nie ma takiego strumienia na liście.")
 
 
+# czy ocenzurowany wynik strumienia dalej jest w magazynie
+# (retencja go nie usuwa: dotyczy tylko oryginalow wgranych filmow, a strumien oryginalu nie ma;
+# wyniku moze nie byc, bo strumien skonczyl sie bledem przed pierwsza klatka albo plik zniknal z dysku)
+def czy_wynik_strumienia(wpis, folder=FOLDER_MAGAZYNU):
+    return bool(wpis.get("wynik")) and (Path(folder) / wpis["wynik"]).exists()
+
+
 # usuniecie wpisu strumienia razem z zapisanym wynikiem
 def usun_strumien(id_strumienia, folder=FOLDER_MAGAZYNU):
     folder = Path(folder)
@@ -356,16 +366,50 @@ def usun_strumien(id_strumienia, folder=FOLDER_MAGAZYNU):
         zapisz_strumienie([w for w in strumienie if w["id"] != id_strumienia], folder)
 
 
-# ---------- jawne kopie na czas przetwarzania i ogladania ----------
+# ---------- jawna tresc plikow na czas przetwarzania i ogladania ----------
+
+# folder na jawne pliki tymczasowe: dla magazynu programu folder uzytkownika, dla innego (testy) podfolder
+def folder_tymczasowy(folder=FOLDER_MAGAZYNU):
+    folder = Path(folder)
+    if folder != FOLDER_MAGAZYNU:
+        return folder / FOLDER_TYMCZASOWY
+    # Python ze sklepu Microsoft przekierowuje AppData do swojego folderu (Packages\...\LocalCache),
+    # a ffmpeg i programy brokera tego przekierowania nie widza ("No such file or directory"),
+    # wiec tworzymy folder i oddajemy jego prawdziwe polozenie na dysku
+    try:
+        FOLDER_TYMCZASOWY_UZYTKOWNIKA.mkdir(parents=True, exist_ok=True)
+    except OSError as blad:
+        raise BladMagazynu(f"Nie udało się utworzyć folderu na pliki tymczasowe: {blad}")
+    return Path(os.path.realpath(FOLDER_TYMCZASOWY_UZYTKOWNIKA))
+
+
+# jawna tresc pliku z magazynu bez kopii na dysku: zwraca adres http://127.0.0.1:..., spod ktorego ffmpeg
+# i odtwarzacz czytaja film odszyfrowywany w locie (patrz serwer_plikow), po uzyciu trzeba wywolac cofnij
+def wystaw(nazwa_pliku, folder=FOLDER_MAGAZYNU):
+    zrodlo = Path(folder) / nazwa_pliku
+    if not zrodlo.exists():
+        raise BladMagazynu("Pliku nie ma już w magazynie (mógł zostać usunięty przez retencję).")
+    try:
+        # pierwszy kawalek na probe, zeby zly klucz albo zepsuty plik wyszedl od razu, z czytelnym bledem
+        szyfrowanie.CzytnikZaszyfrowanego(zrodlo).czytaj(0, 1)
+    except (OSError, szyfrowanie.BladSzyfrowania) as blad:
+        raise BladMagazynu(f"Nie udało się odszyfrować pliku: {blad}")
+    return serwer_plikow.wystaw(zrodlo)
+
+
+def cofnij(adres):
+    serwer_plikow.cofnij(adres)
+
 
 # odszyfrowanie pliku z magazynu do folderu tymczasowego, zwraca sciezke kopii
-# kopie trzeba potem usunac (usun_kopie), na starcie programu i tak czyscimy caly folder
+# (program sam tego nie uzywa, film czyta przez wystaw; zostaje do sprawdzania wynikow w testach)
+# kopie trzeba potem usunac (usun_kopie)
 def odszyfruj_kopie(nazwa_pliku, folder=FOLDER_MAGAZYNU):
     folder = Path(folder)
     zrodlo = folder / nazwa_pliku
     if not zrodlo.exists():
         raise BladMagazynu("Pliku nie ma już w magazynie (mógł zostać usunięty przez retencję).")
-    tymczasowe = folder / FOLDER_TYMCZASOWY
+    tymczasowe = folder_tymczasowy(folder)
     tymczasowe.mkdir(parents=True, exist_ok=True)
     kopia = tymczasowe / (uuid.uuid4().hex + Path(nazwa_pliku).suffix)
     try:
@@ -374,23 +418,6 @@ def odszyfruj_kopie(nazwa_pliku, folder=FOLDER_MAGAZYNU):
         kopia.unlink(missing_ok=True)
         raise BladMagazynu(f"Nie udało się odszyfrować pliku: {blad}")
     return kopia
-
-
-# odszyfrowanie dowolnego pliku (np. zdjecia reportera, podanego pelna sciezka)
-# niezaszyfrowany plik zwracamy bez zmian, wtedy niczego potem nie usuwamy
-def odszyfruj_sciezke(sciezka, folder=FOLDER_MAGAZYNU):
-    sciezka = Path(sciezka)
-    if not szyfrowanie.czy_zaszyfrowany(sciezka):
-        return sciezka, False
-    tymczasowe = Path(folder) / FOLDER_TYMCZASOWY
-    tymczasowe.mkdir(parents=True, exist_ok=True)
-    kopia = tymczasowe / (uuid.uuid4().hex + sciezka.suffix)
-    try:
-        szyfrowanie.odszyfruj_plik(sciezka, kopia)
-    except (OSError, szyfrowanie.BladSzyfrowania) as blad:
-        kopia.unlink(missing_ok=True)
-        raise BladMagazynu(f"Nie udało się odszyfrować pliku {sciezka.name}: {blad}")
-    return kopia, True
 
 
 # zapisanie odszyfrowanego pliku w miejscu wybranym przez uzytkownika (np. zaakceptowany wynik)
@@ -412,13 +439,29 @@ def usun_kopie(sciezka):
         log.warning("Nie udalo sie usunac kopii %s", Path(sciezka).name)
 
 
-# usuniecie wszystkich jawnych kopii (na starcie programu)
+# foldery, w ktorych moga lezec pliki tymczasowe: obecny i dawny (podfolder magazynu)
+def foldery_tymczasowe(folder=FOLDER_MAGAZYNU):
+    foldery = [folder_tymczasowy(folder)]
+    if Path(folder) / FOLDER_TYMCZASOWY not in foldery:
+        foldery.append(Path(folder) / FOLDER_TYMCZASOWY)
+    return foldery
+
+
+# usuniecie wszystkich plikow tymczasowych (na starcie i przy zamykaniu programu)
 def wyczysc_tymczasowe(folder=FOLDER_MAGAZYNU):
-    tymczasowe = Path(folder) / FOLDER_TYMCZASOWY
-    if not tymczasowe.exists():
-        return
-    for plik in tymczasowe.iterdir():
-        usun_kopie(plik)
+    for tymczasowe in foldery_tymczasowe(folder):
+        if not tymczasowe.exists():
+            continue
+        for plik in tymczasowe.iterdir():
+            if plik.is_file():
+                usun_kopie(plik)
+
+
+# zamykanie programu: nic sie juz nie przetwarza ani nie gra, wiec adresy jawnych plikow przestaja dzialac,
+# a z dysku znikaja pliki tymczasowe
+def sprzatnij_na_koniec(folder=FOLDER_MAGAZYNU):
+    serwer_plikow.zatrzymaj()
+    wyczysc_tymczasowe(folder)
 
 
 # zaszyfrowanie gotowego wyniku: jawny plik z folderu tymczasowego -> magazyn, jawny plik usuwamy
@@ -578,8 +621,10 @@ def napraw_po_przerwaniu(folder=FOLDER_MAGAZYNU):
         log.warning("Strumien %s zostal przerwany (program zamkniety w trakcie nadawania)", wpis["id"])
         wpis["status"] = STATUS_ZAKONCZONY
         wpis["blad"] = "Strumień został przerwany (program został zamknięty w trakcie nadawania)."
-        jawny = folder / FOLDER_TYMCZASOWY / wpis.get("wynik_tymczasowy", "")
-        if wpis.get("wynik_tymczasowy") and jawny.is_file() and jawny.stat().st_size > 0:
+        jawne = [f / wpis.get("wynik_tymczasowy", "") for f in foldery_tymczasowe(folder)]
+        jawne = [jawny for jawny in jawne if jawny.is_file() and jawny.stat().st_size > 0]
+        if wpis.get("wynik_tymczasowy") and jawne:
+            jawny = jawne[0]
             try:
                 zaszyfruj_wynik(jawny, wpis["wynik_tymczasowy"], folder)
                 wpis["wynik"] = wpis["wynik_tymczasowy"]

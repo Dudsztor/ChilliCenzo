@@ -152,8 +152,11 @@ class RamkiWstecz:
         self.ile = max(1, min(12, round(fps * sekundy)))
         self.szerokosc = szerokosc
         self.wysokosc = wysokosc
-        self.czekajace = []  # [nr, dane, ramki, (dx, dy) obrazu wzgledem poprzedniej klatki]
+        # [nr, dane, [(numer toru, ramka), ...], (dx, dy) obrazu wzgledem poprzedniej klatki]
+        self.czekajace = []
         self.znane = set()
+        # tory, ktorych ramki naprawde poszly do rozmycia (do statystyki rozmazanych twarzy)
+        self.oddane_tory = set()
 
     # ramki = lista (numer toru, (x1, y1, x2, y2)) twarzy do rozmycia w tej klatce
     # przesuniecie = (dx, dy) obrazu wzgledem poprzedniej klatki (ruch kamery)
@@ -163,15 +166,33 @@ class RamkiWstecz:
             if tor in self.znane:
                 continue
             self.znane.add(tor)
-            self.cofnij(ramka, przesuniecie)
-        self.czekajace.append([nr, dane, [tuple(ramka) for _, ramka in ramki], przesuniecie])
+            self.cofnij(ramka, przesuniecie, tor)
+        self.czekajace.append([nr, dane, [(tor, tuple(ramka)) for tor, ramka in ramki], przesuniecie])
         gotowe = []
         while len(self.czekajace) > self.ile:
-            gotowe.append(tuple(self.czekajace.pop(0)[:3]))
+            gotowe.append(self.oddaj(self.czekajace.pop(0)))
         return gotowe
 
+    # klatka wychodzi z kolejki: (nr, dane, lista ramek), juz bez numerow torow
+    def oddaj(self, klatka):
+        self.oddane_tory.update(tor for tor, _ in klatka[2])
+        return klatka[0], klatka[1], [ramka for _, ramka in klatka[2]]
+
+    # twarz z tego toru okazala sie reporterem: zdejmujemy jej ramki z klatek, ktore jeszcze czekaja
+    # (reporter bywa rozpoznany dopiero przy drugim, trzecim wykryciu: twarz wjezdza w kadr, ruch, profil;
+    # bez tego zostawal zamazany na pierwszych klatkach); klatek juz oddanych nie da sie cofnac
+    # zwraca, z ilu klatek zdjeto ramki
+    def odkryj(self, tor):
+        ile = 0
+        for klatka in self.czekajace:
+            zostaja = [(t, ramka) for t, ramka in klatka[2] if t != tor]
+            if len(zostaja) != len(klatka[2]):
+                klatka[2] = zostaja
+                ile += 1
+        return ile
+
     # dopisanie nowej twarzy do czekajacych klatek, od najnowszej do najstarszej
-    def cofnij(self, ramka, przesuniecie):
+    def cofnij(self, ramka, przesuniecie, tor=None):
         x1, y1, x2, y2 = [float(liczba) for liczba in ramka]
         szer, wys = x2 - x1, y2 - y1
         if szer <= 0 or wys <= 0:
@@ -192,12 +213,12 @@ class RamkiWstecz:
             a, b = max(0, int(a)), max(0, int(b))
             c, d = min(self.szerokosc, int(c)), min(self.wysokosc, int(d))
             if c > a and d > b:
-                klatka[2].append((a, b, c, d))
+                klatka[2].append((tor, (a, b, c, d)))
             dx, dy = klatka[3]
 
     # koniec filmu: reszta czekajacych klatek
     def zakoncz(self):
-        gotowe = [tuple(klatka[:3]) for klatka in self.czekajace]
+        gotowe = [self.oddaj(klatka) for klatka in self.czekajace]
         self.czekajace = []
         return gotowe
 
@@ -341,10 +362,17 @@ def wektor_reportera(silnik, sciezki):
 
     import cv2
 
+    from chillicenzo.dane import szyfrowanie
+
     zdjecia = []
     for sciezka in sciezki:
-        # imdecode zamiast imread, bo imread nie radzi sobie z polskimi znakami w sciezce
-        zdjecie = cv2.imdecode(np.fromfile(str(sciezka), np.uint8), cv2.IMREAD_COLOR)
+        # zdjecia w magazynie sa zaszyfrowane: odszyfrowujemy je w pamieci, jawna kopia nie trafia na dysk
+        # (imdecode zamiast imread takze dlatego, ze imread nie radzi sobie z polskimi znakami w sciezce)
+        try:
+            bajty = szyfrowanie.wczytaj_bajty(sciezka)
+        except (OSError, szyfrowanie.BladSzyfrowania) as blad:
+            raise BrakDetektora(f"Nie udało się odszyfrować zdjęcia {Path(sciezka).name}: {blad}")
+        zdjecie = cv2.imdecode(np.frombuffer(bajty, np.uint8), cv2.IMREAD_COLOR) if bajty else None
         if zdjecie is None:
             raise BrakDetektora(f"Nie udało się otworzyć zdjęcia {Path(sciezka).name}.")
         zdjecia.append(zdjecie)
