@@ -1,0 +1,638 @@
+% Instrukcja użytkownika – ChilliCenzo
+% Overleaf: kompilator pdfLaTeX. Zrzuty ekranu (PNG) muszą leżeć w tym samym folderze co ten plik:
+% okno_logowania.png, 2fa.png, zadania.png, nowe_zadanie.png, do_akceptacji.png, zaakceptowane.png,
+% na_zywo.png, archiwumzakl.png, reporterzy.png, statystyki.png, ustawienia.png, users.png,
+% moje_konto.png, skroty.png, przed_i_po.png
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[polish]{babel}
+\usepackage{lmodern}
+\usepackage[a4paper,margin=2.3cm,headheight=14pt]{geometry}
+\usepackage{array,booktabs,longtable}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage{lastpage}
+\usepackage{float}
+\usepackage{caption}
+\usepackage[hidelinks]{hyperref}
+
+% ---------- wygląd ----------
+\definecolor{akcent}{HTML}{1F6FD0}
+\definecolor{tlo}{HTML}{EEF3FA}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small Instrukcja użytkownika -- ChilliCenzo}
+\fancyhead[R]{\small System cenzury danych w materiałach wideo}
+\fancyfoot[C]{\small Strona \thepage{} z \pageref{LastPage}}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.5em}
+\renewcommand{\arraystretch}{1.25}
+\captionsetup{font=small,labelfont=bf}
+\setlist{itemsep=0.15em,topsep=0.3em}
+
+% kolumna z zawijaniem tekstu, wyrównana do lewej
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+% nazwy plików, folderów i poleceń
+\newcommand{\kod}[1]{\texttt{\detokenize{#1}}}
+% napis z interfejsu: przycisk, pole, zakładka
+\newcommand{\gui}[1]{\textbf{#1}}
+% klawisz albo skrót
+\newcommand{\klawisz}[1]{\texttt{#1}}
+% zrzut ekranu: \obraz{plik}{podpis}{etykieta}
+\newcommand{\obraz}[3]{%
+  \begin{figure}[H]
+    \centering
+    \includegraphics[width=0.8\textwidth]{#1}
+    \caption{#2}\label{#3}
+  \end{figure}}
+% ramka z ważną uwagą
+\newcommand{\uwaga}[1]{%
+  \par\smallskip
+  \fcolorbox{akcent}{tlo}{\parbox{\dimexpr\textwidth-2\fboxsep-2\fboxrule}{\textbf{Uwaga.} #1}}%
+  \par\smallskip}
+
+\begin{document}
+
+% ---------- strona tytułowa ----------
+\begin{titlepage}
+  \centering
+  \vspace*{4cm}
+  {\LARGE Instrukcja użytkownika\par}
+  \vspace{1.2cm}
+  {\Huge\bfseries ChilliCenzo\par}
+  \vspace{0.8cm}
+  {\Large System cenzury danych w materiałach wideo\par}
+  \vfill
+  {\large Krzysztof Dudzik\par Karol Brodowicz\par Kacper Rosner\par}
+  \vspace{1.5cm}
+  {\large 8 grudnia 2026\par}
+  \vspace{2cm}
+\end{titlepage}
+
+\tableofcontents
+\newpage
+
+% =====================================================================
+\section{Do czego służy aplikacja}
+
+ChilliCenzo usuwa z nagrań wideo dane, po których można rozpoznać osoby. Na obrazie rozmazuje twarze
+oraz tekst (w tym tablice rejestracyjne), a w dźwięku zmienia głos wszystkich osób i zagłusza
+wypowiedziane dane osobowe: imiona i nazwiska, adresy, numery telefonu, PESEL, NIP, REGON, kody pocztowe,
+adresy e-mail i daty. Twarz jednej wybranej osoby, reportera, może zostać odsłonięta.
+
+Aplikacja pracuje na dwa sposoby:
+
+\begin{itemize}
+  \item \textbf{Film z pliku} -- wgrywasz plik, aplikacja go cenzuruje, a gotowy wynik oglądasz
+        i akceptujesz albo odrzucasz. Dopiero zaakceptowany film można zapisać na dysku.
+  \item \textbf{Strumień na żywo} -- obraz z kamery RTSP (albo film nadawany w tempie odtwarzania) jest
+        cenzurowany na bieżąco i od razu udostępniany widzom, bez akceptacji.
+\end{itemize}
+
+\obraz{przed_i_po.png}{Klatka filmu przed cenzurą i po niej}{fig:przed-po}
+
+Całe przetwarzanie odbywa się na Twoim komputerze. Nagrania, zdjęcia i rozpoznana mowa nie są nigdzie
+wysyłane.
+
+\subsection{Role użytkowników}
+
+\begin{longtable}{@{}L{3.2cm}L{12.6cm}@{}}
+\toprule
+\textbf{Rola} & \textbf{Co może robić} \\
+\midrule
+\endhead
+Administrator & Wgrywa filmy, uruchamia cenzurę i strumień na żywo, akceptuje wyniki, prowadzi bazę
+  reporterów, ustawia czas przechowywania oryginałów i zarządza kontami. Widzi listę oryginałów, ale nie
+  może ich odtwarzać. \\
+Archiwum & Widzi tylko zakładkę \gui{Archiwum} i jako jedyne konto może odtwarzać oryginalne,
+  nieocenzurowane filmy. \\
+\bottomrule
+\end{longtable}
+
+Role są rozdzielone celowo: osoba, która konfiguruje system, nie ogląda nieocenzurowanego materiału.
+
+% =====================================================================
+\section{Wymagania i instalacja}
+
+\subsection{Co jest potrzebne}
+
+\begin{itemize}
+  \item komputer z systemem Windows,
+  \item Python w wersji od 3.11 do 3.14 (z python.org albo ze sklepu Microsoft),
+  \item kompilator gcc z pakietu MSYS2 -- aplikacja buduje nim część programu przy pierwszym uruchomieniu,
+  \item FFmpeg z programem ffprobe -- jeśli go nie ma, instalator doinstaluje go sam,
+  \item karta graficzna NVIDIA, AMD lub Intel (zalecana); bez niej aplikacja działa na procesorze, ale
+        wolniej,
+  \item telefon z aplikacją uwierzytelniającą, np. Google Authenticator, Microsoft Authenticator lub
+        Aegis,
+  \item połączenie z internetem przy instalacji i pierwszym użyciu (pobierane są modele i narzędzia).
+\end{itemize}
+
+Kompilator gcc instaluje się w dwóch krokach. Najpierw w wierszu poleceń Windows:
+
+\begin{verbatim}
+winget install MSYS2.MSYS2
+\end{verbatim}
+
+a potem w oknie ,,MSYS2 UCRT64'':
+
+\begin{verbatim}
+pacman -S mingw-w64-ucrt-x86_64-gcc
+\end{verbatim}
+
+\subsection{Pierwsze uruchomienie}
+
+\begin{enumerate}
+  \item Otwórz folder aplikacji i uruchom plik \kod{uruchom.bat} (dwukrotne kliknięcie).
+  \item Przy pierwszym uruchomieniu skrypt sam przygotuje środowisko: utworzy folder \kod{.venv},
+        zainstaluje biblioteki i pobierze modele. Trwa to od kilku do kilkunastu minut. Nie zamykaj okna
+        konsoli.
+  \item Po zakończeniu instalacji aplikacja uruchomi się sama i poprosi o utworzenie konta
+        administratora (rozdział~\ref{sec:pierwsze-konto}).
+\end{enumerate}
+
+Każde następne uruchomienie to ponowne otwarcie \kod{uruchom.bat}; instalacja już się nie powtarza.
+Pierwsze zadanie po instalacji może trwać dłużej, bo część modeli pobiera się dopiero przy pierwszym
+użyciu.
+
+% =====================================================================
+\section{Logowanie i konto}
+
+\subsection{Utworzenie konta administratora}\label{sec:pierwsze-konto}
+
+Gdy w aplikacji nie ma jeszcze żadnego konta, zamiast logowania pojawia się okno
+\gui{Utwórz konto administratora} (rys.~\ref{fig:konfiguracja}).
+
+\begin{enumerate}
+  \item Wpisz login: od 3 do 32 znaków, małe litery bez polskich znaków, cyfry, kropka, \kod{_} albo
+        \kod{-}.
+  \item Wpisz hasło: co najmniej 12 znaków, bez loginu w środku.
+  \item W aplikacji uwierzytelniającej na telefonie dodaj nowe konto i zeskanuj kod QR z okna. Jeśli nie
+        możesz zeskanować kodu, przepisz ręcznie \gui{Sekret} (przycisk \gui{Kopiuj sekret} kopiuje go do
+        schowka).
+  \item Przepisz do pola \gui{Kod z aplikacji} sześć cyfr, które pokazuje telefon.
+  \item Kliknij \gui{Zapisz i wejdź}.
+  \item Pojawi się okno \gui{Kody zapasowe} z dziesięcioma kodami. Zapisz je do pliku albo skopiuj,
+        zaznacz \gui{Zapisałem kody w bezpiecznym miejscu} i kliknij \gui{Dalej}.
+\end{enumerate}
+
+\obraz{2fa.png}{Konfiguracja konta i parowanie aplikacji uwierzytelniającej}{fig:konfiguracja}
+
+\uwaga{Kody zapasowe są pokazywane tylko raz. Każdy działa jeden raz i zastępuje kod z telefonu, na
+przykład gdy zgubisz telefon. Przechowuj je poza komputerem, na którym działa aplikacja.}
+
+\subsection{Logowanie}
+
+W oknie logowania (rys.~\ref{fig:logowanie}) podaj \gui{Login}, \gui{Hasło} i \gui{Kod 2FA}, czyli sześć
+cyfr z aplikacji na telefonie albo jeden z kodów zapasowych w postaci \kod{XXXX-XXXX}. Następnie kliknij
+\gui{Zaloguj}.
+
+\obraz{okno_logowania.png}{Okno logowania}{fig:logowanie}
+
+Warto wiedzieć:
+
+\begin{itemize}
+  \item Kod z telefonu zmienia się co 30 sekund i działa tylko raz. Jeśli logowanie się nie powiodło,
+        poczekaj na następny kod.
+  \item Przy złym loginie, haśle albo kodzie komunikat jest zawsze ten sam -- aplikacja celowo nie
+        podaje, co było błędne.
+  \item Jeśli zegar w telefonie nie jest ustawiany automatycznie, kody mogą się nie zgadzać.
+\end{itemize}
+
+\subsection{Pierwsze logowanie na nowe konto}
+
+Konto założone przez administratora ma hasło tymczasowe. Przy pierwszym logowaniu wpisz login i to
+hasło, a pole kodu zostaw puste. Aplikacja otworzy okno \gui{Dokończ konfigurację konta}, w którym
+ustawiasz własne hasło i parujesz aplikację na telefonie -- tak samo jak w
+rozdziale~\ref{sec:pierwsze-konto}. Na dokończenie konfiguracji jest 10 minut.
+
+\subsection{Okno ,,Moje konto''}
+
+Okno otwiera przycisk \gui{Moje konto} w prawym górnym rogu albo skrót \klawisz{Ctrl+Shift+K}
+(rys.~\ref{fig:moje-konto}). Możesz w nim:
+
+\begin{itemize}
+  \item \textbf{zmienić hasło} -- podajesz obecne hasło i dwa razy nowe, potem \gui{Zmień hasło};
+  \item \textbf{wygenerować nowe kody zapasowe} -- przycisk \gui{Nowe kody zapasowe}; wymaga aktualnego
+        kodu z aplikacji, a stare kody przestają działać;
+  \item \textbf{sparować nową aplikację} -- przycisk \gui{Sparuj nową aplikację\ldots}, np. po zmianie
+        telefonu. Podajesz kod ze starej aplikacji albo kod zapasowy, skanujesz nowy kod QR i wpisujesz
+        kod z nowej aplikacji. Poprzednie parowanie przestaje działać.
+\end{itemize}
+
+\obraz{moje_konto.png}{Okno ,,Moje konto''}{fig:moje-konto}
+
+% =====================================================================
+\section{Cenzura filmu krok po kroku}
+
+Praca z filmem przechodzi przez cztery zakładki: \gui{Zadania} (wgranie), \gui{Nowe zadanie}
+(ustawienia i przetwarzanie), \gui{Do akceptacji} (obejrzenie wyniku) i \gui{Zaakceptowane} (zapis na
+dysku). Film ma w tym czasie jeden z pięciu statusów:
+
+\begin{longtable}{@{}L{3.6cm}L{12.2cm}@{}}
+\toprule
+\textbf{Status} & \textbf{Co oznacza} \\
+\midrule
+\endhead
+OCZEKUJE & film jest wgrany i czeka na przetworzenie \\
+PRZETWARZANIE & trwa cenzura \\
+DO\_AKCEPTACJI & wynik jest gotowy i czeka na obejrzenie \\
+ZAAKCEPTOWANY & wynik zatwierdzony, można go zapisać na dysku \\
+ODRZUCONY & wynik odrzucony, film można przetworzyć ponownie \\
+\bottomrule
+\end{longtable}
+
+\subsection{Krok 1: wgranie filmu}
+
+\begin{enumerate}
+  \item Przejdź do zakładki \gui{Zadania} (rys.~\ref{fig:zadania}).
+  \item Kliknij \gui{Wgraj film} i wybierz plik z dysku.
+  \item Poczekaj, aż film się wgra. Pojawi się na liście ze statusem OCZEKUJE.
+\end{enumerate}
+
+Aplikacja przyjmuje pliki MP4 i MOV z kodekiem H.264 lub H.265, o długości do 30 minut. Plik
+niespełniający tych warunków jest odrzucany z komunikatem. Oryginał na dysku pozostaje nietknięty;
+do aplikacji trafia jego zaszyfrowana kopia.
+
+\obraz{zadania.png}{Zakładka ,,Zadania''}{fig:zadania}
+
+W tej samej zakładce przycisk \gui{Usuń zaznaczony} usuwa film razem z wynikiem, a \gui{Zapisz
+wynik\ldots} zapisuje na dysku wynik filmu zaakceptowanego. Podczas wgrywania nie da się zamknąć
+aplikacji.
+
+\subsection{Krok 2: ustawienia i start}
+
+W zakładce \gui{Nowe zadanie} (rys.~\ref{fig:nowe-zadanie}) ustawiasz, jak film ma zostać ocenzurowany.
+
+\begin{longtable}{@{}L{4.4cm}L{11.4cm}@{}}
+\toprule
+\textbf{Pole} & \textbf{Znaczenie} \\
+\midrule
+\endhead
+\gui{Wgrany film} & Film do przetworzenia. Na liście są filmy wgrane w zakładce \gui{Zadania}. \\
+\gui{Dźwięk MP3} & Opcjonalny osobny dźwięk. Po wybraniu pliku (\gui{Wybierz MP3\ldots}) obraz pochodzi
+  z filmu, a dźwięk z pliku MP3, przycięty do długości filmu. \gui{Bez MP3} przywraca dźwięk z filmu. \\
+\gui{Twarze} & Rozmazuje twarze wszystkich osób poza wybranym reporterem. \\
+\gui{Tekst i tablice} & Rozmazuje tekst w kadrze: tablice rejestracyjne, dokumenty, ekrany, napisy. \\
+\gui{Głos} & Zmienia głos wszystkich osób (także reportera) i zagłusza tonem wypowiedziane dane osobowe.
+  Mowa jest rozpoznawana po polsku i po angielsku; języka nie trzeba wybierać. \\
+\gui{Przesunięcie głosu (półtony)} & O ile zmienić wysokość głosu: od $-12$ do $+12$, domyślnie $+4$.
+  Wartości dodatnie podwyższają głos, ujemne obniżają. \\
+\gui{Reporter} & Osoba, której twarz ma pozostać widoczna. \gui{brak -- rozmazujemy wszystkich} oznacza,
+  że zamazane będą wszystkie twarze. Reporterów dodaje się w zakładce \gui{Reporterzy}. \\
+\gui{Format wyniku} & MP4 albo MOV. \\
+\gui{Rozdzielczość} & Jak w oryginale albo jedna z: 1280$\times$720, 1920$\times$1080,
+  2560$\times$1440, 3840$\times$2160. \\
+\bottomrule
+\end{longtable}
+
+Musi być zaznaczona co najmniej jedna z opcji: \gui{Twarze}, \gui{Tekst i tablice}, \gui{Głos}.
+
+\obraz{nowe_zadanie.png}{Zakładka ,,Nowe zadanie''}{fig:nowe-zadanie}
+
+Kliknij \gui{Start}. Pasek postępu pokazuje, ile filmu zostało już przetworzone. Najpierw wczytują się
+modele, więc przez pierwsze kilkanaście sekund postęp stoi na zerze. Rozpoczętego przetwarzania nie
+da się przerwać ani zamknąć w jego trakcie aplikacji; trzeba poczekać do końca. Przycisk \gui{Anuluj}
+jest dostępny tylko przed startem i czyści formularz (wybrany MP3 i reportera).
+
+Wynik zawsze ma najwyżej 30 klatek na sekundę; film nagrany np. w 60 kl/s zostanie zapisany w 30 kl/s.
+Jeśli przetwarzanie zakończy się błędem, film wraca do statusu OCZEKUJE, a opis błędu pojawia się pod
+przyciskami w zakładce \gui{Nowe zadanie}. Wystarczy uruchomić zadanie jeszcze raz.
+
+\subsection{Krok 3: obejrzenie i akceptacja}
+
+Wykrywanie nie jest bezbłędne, dlatego każdy film przed wydaniem musi obejrzeć człowiek.
+
+\begin{enumerate}
+  \item Przejdź do zakładki \gui{Do akceptacji} (rys.~\ref{fig:akceptacja}) i wybierz film z listy.
+  \item Obejrzyj wynik w odtwarzaczu. Sprawdź, czy wszystkie twarze i napisy są zamazane przez cały
+        czas, czy reporter jest odsłonięty i czy dane osobowe w mowie są zagłuszone.
+  \item Kliknij \gui{Akceptuj}, jeśli wynik jest poprawny, albo \gui{Odrzuć}, jeśli coś zostało
+        pominięte.
+\end{enumerate}
+
+\obraz{do_akceptacji.png}{Zakładka ,,Do akceptacji''}{fig:akceptacja}
+
+Odrzucony film dostaje status ODRZUCONY i znów jest dostępny w zakładce \gui{Nowe zadanie}. Możesz go
+przetworzyć ponownie, np. z innymi ustawieniami albo z innym reporterem. Przed akceptacją wyniku nie da
+się zapisać na dysku.
+
+\subsection{Krok 4: zapis wyniku na dysku}
+
+W zakładce \gui{Zaakceptowane} (rys.~\ref{fig:zaakceptowane}) wybierz film i kliknij \gui{Zapisz na
+dysku\ldots}, a potem wskaż miejsce zapisu. Otrzymasz zwykły, odszyfrowany plik MP4 albo MOV, który
+można odtworzyć w dowolnym programie.
+
+\obraz{zaakceptowane.png}{Zakładka ,,Zaakceptowane''}{fig:zaakceptowane}
+
+\subsection{Odtwarzacz}
+
+Odtwarzacz w zakładkach \gui{Do akceptacji}, \gui{Zaakceptowane} i \gui{Archiwum} obsługuje się myszą
+albo z klawiatury:
+
+\begin{longtable}{@{}L{5.2cm}L{10.6cm}@{}}
+\toprule
+\textbf{Klawisz} & \textbf{Działanie} \\
+\midrule
+\endhead
+\klawisz{K} albo \klawisz{Spacja} na suwaku & odtwórz / pauza \\
+strzałki na suwaku & 5 sekund do tyłu / do przodu \\
+\klawisz{PageUp} / \klawisz{PageDown} & 30 sekund do tyłu / do przodu \\
+\klawisz{Home} / \klawisz{End} & początek / koniec filmu \\
+\klawisz{M} & wycisz / włącz dźwięk \\
+\bottomrule
+\end{longtable}
+
+Film w kodeku H.265 jest przed odtworzeniem zamieniany na podgląd, więc otwiera się chwilę dłużej.
+
+% =====================================================================
+\section{Reporterzy}
+
+Reporter to osoba, której twarzy aplikacja nie zamazuje. Aplikacja rozpoznaje ją na podstawie zdjęć,
+które wgrywasz raz do bazy; potem przy każdym zadaniu wystarczy wybrać reportera z listy.
+
+\subsection{Dodanie reportera}
+
+\begin{enumerate}
+  \item Przejdź do zakładki \gui{Reporterzy} (rys.~\ref{fig:reporterzy}).
+  \item W polu \gui{Nazwa} wpisz nazwę reportera. Nazwa nie może się powtarzać.
+  \item Kliknij \gui{Wybierz zdjęcia\ldots} i wskaż od 1 do 15 zdjęć twarzy (JPG, PNG, BMP lub WEBP).
+        \gui{Usuń zdjęcia} czyści wybór.
+  \item Kliknij \gui{Dodaj reportera}.
+\end{enumerate}
+
+\obraz{reporterzy.png}{Zakładka ,,Reporterzy''}{fig:reporterzy}
+
+Aplikacja sprawdza każde zdjęcie. Odrzuca plik, którego nie da się otworzyć jako obrazu, oraz zdjęcie,
+na którym nie wykryła twarzy. Żeby rozpoznawanie działało dobrze:
+
+\begin{itemize}
+  \item wybieraj wyraźne, dobrze oświetlone zdjęcia, na których twarz jest duża i widoczna z przodu,
+  \item dodaj kilka zdjęć w różnych ujęciach (lekko z boku, z okularami i bez, w innym świetle),
+  \item nie używaj zdjęć grupowych -- na zdjęciu powinna być jedna osoba.
+\end{itemize}
+
+\subsection{Usunięcie reportera}
+
+Zaznacz reportera na liście i kliknij \gui{Usuń zaznaczonego}. Razem z reporterem trwale usuwane są
+jego zdjęcia.
+
+\uwaga{W jednym zadaniu można wybrać najwyżej jednego reportera. Głos reportera jest zmieniany tak samo
+jak głos pozostałych osób.}
+
+% =====================================================================
+\section{Strumień na żywo}
+
+Zakładka \gui{Na żywo} (rys.~\ref{fig:na-zywo}) cenzuruje obraz i dźwięk na bieżąco i udostępnia je
+widzom jako strumień RTSP. Jednocześnie ocenzurowany strumień zapisuje się w aplikacji. Naraz może
+działać jeden strumień.
+
+\uwaga{Strumień wychodzi do widzów od razu, bez obejrzenia i akceptacji. Jeśli wykrywanie coś pominie,
+widzowie to zobaczą. Z tego powodu strumień może uruchomić tylko administrator.}
+
+\obraz{na_zywo.png}{Zakładka ,,Na żywo''}{fig:na-zywo}
+
+\subsection{Uruchomienie strumienia}
+
+\begin{enumerate}
+  \item Wybierz źródło:
+    \begin{itemize}
+      \item \gui{Strumień RTSP} -- wpisz adres kamery w polu \gui{Adres}, np.
+            \texttt{rtsp://login:hasło@adres-kamery:554/ścieżka}. Adres musi zaczynać się od \kod{rtsp://}
+            albo \kod{rtsps://} i nie może zawierać spacji.
+      \item \gui{Film z magazynu} -- wybierz wgrany film, który nie ma jeszcze ocenzurowanej wersji
+            (status OCZEKUJE albo ODRZUCONY). Zostanie nadany w tempie odtwarzania.
+    \end{itemize}
+  \item Kliknij \gui{Sprawdź źródło}, żeby upewnić się, że aplikacja odbiera obraz.
+  \item W grupie \gui{Co anonimizować?} zaznacz \gui{Twarze}, \gui{Tekst i tablice}, \gui{Głos}, ustaw
+        przesunięcie głosu, wybierz reportera i rozdzielczość -- tak samo jak przy filmie.
+  \item Kliknij \gui{Uruchom strumień}. Wczytanie modeli trwa kilkanaście sekund.
+  \item Gdy strumień ruszy, w polu \gui{Adres dla widzów} pojawi się adres w postaci
+        \kod{rtsp://<IP>:<port>/chillicenzo/<id>}. Przycisk \gui{Kopiuj adres} kopiuje go do schowka.
+\end{enumerate}
+
+Dwie rzeczy, o których warto pamiętać:
+
+\begin{itemize}
+  \item Bez opcji \gui{Głos} strumień idzie bez dźwięku, ponieważ mowa nie jest wtedy sprawdzana.
+  \item Przy źródle 4K wybierz rozdzielczość 1920$\times$1080 -- opóźnienie będzie mniejsze.
+\end{itemize}
+
+\subsection{Odbiór przez widzów}
+
+Widz otwiera adres strumienia w odtwarzaczu obsługującym RTSP, na przykład w programie VLC (menu
+\gui{Media} $\rightarrow$ \gui{Otwórz strumień w sieci}). Strumień jest dostępny w sieci lokalnej bez
+hasła, dlatego dostęp do niego należy ograniczyć na poziomie sieci.
+
+\subsection{W trakcie nadawania}
+
+Grupa \gui{Strumień} pokazuje stan, czas nadawania i \gui{Opóźnienie obrazu}, czyli czas od odebrania
+klatki ze źródła do jej wysłania widzom. Celem jest opóźnienie najwyżej 15 sekund; po przekroczeniu
+aplikacja wyraźnie to sygnalizuje.
+
+\subsection{Zatrzymanie i historia}
+
+Kliknij \gui{Zatrzymaj strumień}. Aplikacja dokończy to, co jest już w trakcie przetwarzania, i zapisze
+wynik. Dopóki strumień trwa, aplikacji nie da się zamknąć.
+
+Zakończone strumienie są na liście \gui{Historia strumieni} razem z czasem trwania i największym
+opóźnieniem. \gui{Zapisz wynik\ldots} zapisuje nagranie strumienia na dysku jako plik MP4, a \gui{Usuń
+wpis z wynikiem} usuwa wpis razem z nagraniem.
+
+% =====================================================================
+\section{Archiwum i przechowywanie oryginałów}
+
+\subsection{Zakładka ,,Archiwum''}
+
+Zakładka \gui{Archiwum} (rys.~\ref{fig:archiwum}) pokazuje oryginalne, nieocenzurowane filmy.
+Administrator widzi samą listę. Odtworzyć oryginał może tylko użytkownik z rolą \textbf{Archiwum}:
+wybiera film z listy i ogląda go w odtwarzaczu (klawisz \klawisz{Enter} na liście uruchamia
+odtwarzanie).
+
+\obraz{archiwumzakl.png}{Zakładka ,,Archiwum''}{fig:archiwum}
+
+\subsection{Czas przechowywania (retencja)}
+
+Oryginały nie są przechowywane bez końca. W zakładce \gui{Ustawienia i retencja}
+(rys.~\ref{fig:ustawienia}) administrator ustawia, po jakim czasie od wgrania aplikacja je usuwa.
+
+\begin{enumerate}
+  \item W polu \gui{Przechowuj oryginały przez} wpisz liczbę i wybierz jednostkę: sekundy, minuty,
+        godziny albo dni.
+  \item Kliknij \gui{Zapisz}.
+\end{enumerate}
+
+Dozwolony zakres to od 5 sekund do 7 dni; domyślnie jest 7 dni. Ustawienie zostaje po ponownym
+uruchomieniu aplikacji.
+
+\obraz{ustawienia.png}{Zakładka ,,Ustawienia i retencja''}{fig:ustawienia}
+
+Po upływie ustawionego czasu:
+
+\begin{itemize}
+  \item oryginał filmu i osobny dźwięk MP3 są trwale usuwane,
+  \item ocenzurowany wynik zostaje i nadal można go oglądać oraz zapisać,
+  \item filmu bez oryginału nie da się już przetworzyć ponownie ani odtworzyć w archiwum.
+\end{itemize}
+
+Filmu, który jest właśnie przetwarzany albo nadawany na żywo, retencja nie usuwa -- zrobi to zaraz po
+zakończeniu.
+
+\uwaga{Usunięcia oryginału nie da się cofnąć. Jeśli film został odrzucony i chcesz go przetworzyć
+jeszcze raz, zrób to przed upływem czasu przechowywania.}
+
+% =====================================================================
+\section{Statystyki}
+
+Zakładka \gui{Statystyki} (rys.~\ref{fig:statystyki}) pokazuje dane w trzech grupach. Pole \gui{Film}
+przełącza widok między jednym filmem a wszystkimi filmami razem.
+
+\begin{longtable}{@{}L{4.6cm}L{11.2cm}@{}}
+\toprule
+\textbf{Grupa} & \textbf{Co pokazuje} \\
+\midrule
+\endhead
+Anonimizacja & liczbę wyciszonych słów i fragmentów mowy, rozmazanych twarzy oraz klatek
+  z rozmazanym tekstem \\
+Wydajność & szybkość (ile sekund filmu przypada na sekundę pracy), liczbę klatek na sekundę,
+  przepustowość w MB/s i łączny czas przetwarzania \\
+Ilość przetworzonych danych & liczbę filmów w magazynie, przetworzonych, zaakceptowanych
+  i odrzuconych, łączną długość, liczbę klatek oraz rozmiar oryginałów i wyników \\
+\bottomrule
+\end{longtable}
+
+Pod spodem jest tabela \gui{Przetworzone filmy} z danymi każdego filmu osobno.
+
+\obraz{statystyki.png}{Zakładka ,,Statystyki''}{fig:statystyki}
+
+% =====================================================================
+\section{Zarządzanie kontami}
+
+Zakładka \gui{Użytkownicy} (rys.~\ref{fig:uzytkownicy}) jest dostępna tylko dla administratora.
+
+\obraz{users.png}{Zakładka ,,Użytkownicy''}{fig:uzytkownicy}
+
+\begin{longtable}{@{}L{3.6cm}L{12.2cm}@{}}
+\toprule
+\textbf{Przycisk} & \textbf{Działanie} \\
+\midrule
+\endhead
+\gui{Dodaj konto\ldots} & Tworzy konto z wybranym loginem i rolą (archiwum albo administrator).
+  Aplikacja pokazuje hasło tymczasowe, które trzeba bezpiecznie przekazać tej osobie (nie mailem). Przy
+  pierwszym logowaniu osoba ustawia własne hasło i paruje telefon. \\
+\gui{Resetuj hasło} & Nadaje nowe hasło tymczasowe, np. gdy ktoś zapomniał hasła. Przy następnym
+  logowaniu trzeba je zmienić. \\
+\gui{Resetuj 2FA} & Usuwa parowanie telefonu i kody zapasowe, np. gdy ktoś stracił telefon i kody. Przy
+  następnym logowaniu osoba paruje aplikację od nowa. \\
+\gui{Wyłącz} / \gui{Włącz} & Blokuje albo odblokowuje konto. Na wyłączone konto nie da się zalogować. \\
+\gui{Usuń konto} & Trwale usuwa konto. \\
+\bottomrule
+\end{longtable}
+
+Ograniczenia, które chronią przed utratą dostępu do aplikacji:
+
+\begin{itemize}
+  \item ostatniego aktywnego administratora nie można wyłączyć ani usunąć,
+  \item własnego konta nie zmienia się w tej zakładce, tylko w oknie \gui{Moje konto}.
+\end{itemize}
+
+% =====================================================================
+\section{Obsługa z klawiatury i dostępność}
+
+Całą aplikację da się obsłużyć bez myszy. Element, na którym jest fokus, ma grubą, kontrastową ramkę
+w jasnym i w ciemnym motywie, a ważne zdarzenia (np. koniec przetwarzania, błąd, usunięcie oryginału)
+są ogłaszane czytnikowi ekranu.
+
+\begin{longtable}{@{}L{5.6cm}L{10.2cm}@{}}
+\toprule
+\textbf{Skrót} & \textbf{Działanie} \\
+\midrule
+\endhead
+\klawisz{Tab} / \klawisz{Shift+Tab} & następny / poprzedni element \\
+\klawisz{Ctrl+1} \ldots{} \klawisz{Ctrl+9}, \klawisz{Ctrl+0} & zakładka o tym numerze (0 = dziesiąta) \\
+\klawisz{Ctrl+Tab} / \klawisz{Ctrl+Shift+Tab} & następna / poprzednia zakładka \\
+\klawisz{Alt}+litera & przycisk albo pole z podkreśloną literą, np. \klawisz{Alt+S} = \gui{Start} \\
+\klawisz{Enter} / \klawisz{Delete} & w tabelach: główna czynność dla wiersza / usunięcie \\
+\klawisz{Spacja} & naciśnięcie przycisku albo zaznaczenie pola \\
+\klawisz{Esc} & zamknięcie okienka (Anuluj) \\
+\klawisz{Ctrl+Shift+K} & okno \gui{Moje konto} \\
+\klawisz{F1} & lista skrótów bieżącej zakładki \\
+\bottomrule
+\end{longtable}
+
+Klawisz \klawisz{F1} otwiera okno ze skrótami, które działają w zakładce otwartej w danej chwili
+(rys.~\ref{fig:skroty}).
+
+\obraz{skroty.png}{Lista skrótów klawiszowych}{fig:skroty}
+
+Operacje, których nie da się cofnąć (usunięcie filmu, reportera, konta), wymagają potwierdzenia,
+a domyślnie zaznaczona odpowiedź to \gui{Nie}.
+
+% =====================================================================
+\section{Bezpieczeństwo danych}
+
+\begin{itemize}
+  \item Filmy, dźwięk, wyniki, zdjęcia reporterów i listy w folderze \kod{magazyn} są zaszyfrowane
+        (AES-256). Plików z tego folderu nie da się otworzyć poza aplikacją.
+  \item Klucz szyfrujący leży w profilu użytkownika Windows, w pliku
+        \texttt{\%APPDATA\%\textbackslash ChilliCenzo\textbackslash klucz\_magazynu.bin}.
+  \item Hasła i kody zapasowe są przechowywane wyłącznie jako skróty; nikt, także administrator, nie
+        może ich odczytać.
+  \item W logach (\texttt{logi\textbackslash chillicenzo.log}) nie ma haseł, kodów, rozpoznanej mowy ani haseł
+        z adresów kamer.
+\end{itemize}
+
+\uwaga{Utrata pliku klucza oznacza utratę dostępu do wszystkich danych w magazynie. Kopię zapasową
+folderu \kod{magazyn} rób zawsze razem z plikiem klucza i przechowuj je osobno. Konto Windows, na
+którym działa aplikacja, powinno być chronione hasłem.}
+
+% =====================================================================
+\section{Rozwiązywanie problemów}
+
+\begin{longtable}{@{}L{5.4cm}L{10.4cm}@{}}
+\toprule
+\textbf{Problem} & \textbf{Co zrobić} \\
+\midrule
+\endhead
+Nie mogę się zalogować, choć dane są poprawne & Poczekaj na następny kod w telefonie (każdy działa raz)
+  i sprawdź, czy zegar telefonu ustawia się automatycznie. Jeśli nie masz telefonu, użyj kodu
+  zapasowego. \\
+Straciłem telefon i kody zapasowe & Poproś administratora o \gui{Resetuj 2FA}. \\
+Zapomniałem hasła & Poproś administratora o \gui{Resetuj hasło}. \\
+Komunikat ,,Konto jest wyłączone'' & Konto zablokował administrator; tylko on może je włączyć. \\
+Film nie daje się wgrać & Sprawdź, czy to plik MP4 lub MOV z kodekiem H.264 lub H.265 i czy nie jest
+  dłuższy niż 30 minut. \\
+Nie mogę dodać zdjęcia reportera & Na zdjęciu musi być wyraźnie widoczna twarz, a plik musi być
+  prawdziwym obrazem JPG, PNG, BMP lub WEBP. \\
+Reporter został zamazany & Dodaj więcej wyraźnych zdjęć reportera w różnych ujęciach, odrzuć wynik
+  i przetwórz film ponownie. \\
+Twarz albo napis nie zostały zamazane & Odrzuć wynik i przetwórz film ponownie w wyższej
+  rozdzielczości wyniku; drobny tekst jest lepiej wykrywany na większym obrazie. \\
+Przetwarzanie zakończyło się błędem & Film wrócił do statusu OCZEKUJE. Przeczytaj opis błędu
+  w zakładce \gui{Nowe zadanie} i uruchom zadanie jeszcze raz. \\
+Komunikat o braku kompilatora gcc & Zainstaluj MSYS2 i gcc według rozdziału o instalacji, potem uruchom
+  aplikację ponownie. \\
+Nie można przetworzyć filmu -- ,,oryginał został usunięty'' & Minął czas przechowywania. Wgraj film
+  jeszcze raz. \\
+Przetwarzanie jest bardzo wolne & Bez obsługiwanej karty graficznej modele liczą na procesorze. Wybierz
+  niższą rozdzielczość wyniku albo wyłącz opcje, których nie potrzebujesz. \\
+Strumień ma duże opóźnienie & Wybierz rozdzielczość 1920$\times$1080 albo niższą. \\
+Widz nie widzi strumienia & Sprawdź, czy widz jest w tej samej sieci lokalnej, czy adres został
+  przepisany w całości i czy zapora systemu Windows nie blokuje połączenia. \\
+Aplikacja nie chce się zamknąć & Trwa wgrywanie, przetwarzanie albo strumień. Poczekaj na koniec albo
+  zatrzymaj strumień. \\
+Aplikacja została zamknięta awaryjnie w trakcie pracy & Uruchom ją ponownie. Przerwany film wróci do
+  statusu OCZEKUJE, a nadana część strumienia zostanie zachowana w historii. \\
+\bottomrule
+\end{longtable}
+
+Jeśli problem się powtarza, szczegóły są w pliku \texttt{logi\textbackslash chillicenzo.log} w folderze aplikacji.
+
+\end{document}

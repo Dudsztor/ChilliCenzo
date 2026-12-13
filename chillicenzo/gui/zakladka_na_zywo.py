@@ -26,7 +26,7 @@ from chillicenzo.logi import ukryj_haslo
 from chillicenzo.potoki import ffmpeg
 from chillicenzo.uslugi import zadania
 
-KOLUMNY = ["Nazwa", "Status", "Uruchomił", "Start", "Czas", "Maks. opóźnienie", "Uwagi"]
+KOLUMNY = ["Nazwa", "Status", "Uruchomił", "Start", "Czas", "Maks. opóźnienie", "Wynik", "Uwagi"]
 
 # progi opisu opoznienia (wymaganie: najwyzej 15 s)
 OPOZNIENIE_W_NORMIE_S = 10
@@ -45,6 +45,37 @@ def czas_tekstem(sekundy):
     minuty, sekundy = divmod(int(sekundy), 60)
     godziny, minuty = divmod(minuty, 60)
     return f"{godziny}:{minuty:02d}:{sekundy:02d}"
+
+
+# wpis strumienia jako wiersz tabeli (kolumny jak w KOLUMNY); te sama liste pokazuje zakladka "Archiwum"
+def wiersz_strumienia(wpis):
+    uwagi = wpis.get("blad") or ""
+    if not uwagi and wpis.get("zatrzymano"):
+        uwagi = "zatrzymany"
+    if not uwagi and wpis.get("zrodlo_przerwane"):
+        uwagi = "źródło przestało nadawać"
+    opoznienie = wpis.get("opoznienie_maks_s")
+    if wpis.get("status") == STATUS_NA_ZYWO:
+        wynik = "w trakcie zapisu"
+    elif magazyn.czy_wynik_strumienia(wpis):
+        wynik = "zapisany"
+    else:
+        wynik = "usunięty" if wpis.get("wynik") else "brak"
+    return [
+        wpis.get("nazwa", ""),
+        "nadaje" if wpis.get("status") == STATUS_NA_ZYWO else "zakończony",
+        wpis.get("uruchomil", ""),
+        wpis.get("start", ""),
+        czas_tekstem(wpis.get("czas_trwania", 0)) if wpis.get("czas_trwania") is not None else "",
+        f"{opoznienie:.1f} s ({opis_opoznienia(opoznienie)})" if opoznienie is not None else "",
+        wynik,
+        uwagi,
+    ]
+
+
+# strumienie od najnowszego
+def posortuj_strumienie(strumienie):
+    return sorted(strumienie, key=lambda w: w.get("start_czas", 0), reverse=True)
 
 
 # caly strumien w osobnym watku (trwa, az ktos go zatrzyma albo zrodlo przestanie nadawac)
@@ -313,25 +344,10 @@ class ZakladkaNaZywo(QWidget):
         self.pokaz_historie()
 
     def pokaz_historie(self):
-        self.strumienie = sorted(self.strumienie, key=lambda w: w.get("start_czas", 0), reverse=True)
+        self.strumienie = posortuj_strumienie(self.strumienie)
         self.tabela.setRowCount(len(self.strumienie))
         for wiersz, wpis in enumerate(self.strumienie):
-            uwagi = wpis.get("blad", "")
-            if not uwagi and wpis.get("zatrzymano"):
-                uwagi = "zatrzymany"
-            if not uwagi and wpis.get("zrodlo_przerwane"):
-                uwagi = "źródło przestało nadawać"
-            opoznienie = wpis.get("opoznienie_maks_s")
-            wartosci = [
-                wpis.get("nazwa", ""),
-                "nadaje" if wpis.get("status") == STATUS_NA_ZYWO else "zakończony",
-                wpis.get("uruchomil", ""),
-                wpis.get("start", ""),
-                czas_tekstem(wpis.get("czas_trwania", 0)) if wpis.get("czas_trwania") is not None else "",
-                f"{opoznienie:.1f} s ({opis_opoznienia(opoznienie)})" if opoznienie is not None else "",
-                uwagi,
-            ]
-            for kolumna, tekst in enumerate(wartosci):
+            for kolumna, tekst in enumerate(wiersz_strumienia(wpis)):
                 self.tabela.setItem(wiersz, kolumna, QTableWidgetItem(tekst))
         self.tabela.resizeColumnsToContents()
 

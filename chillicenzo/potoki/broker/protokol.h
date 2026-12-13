@@ -57,6 +57,7 @@
 #define WIAD_DOKONCZONE 11     // proces -> broker: wszystko oddane (dodatkowe1 = statystyka procesu)
 #define WIAD_ZAPISZ 12         // broker -> wyjscie: dopisz klatke z miejsca do wyniku
 #define WIAD_BLAD 13           // proces -> broker: blad, przerywamy (opis jest w logu procesu)
+#define WIAD_OBRAZ 14          // broker -> audio: ile klatek poszlo juz do kodera (pole nr)
 
 // flagi wiadomosci
 #define FLAGA_DZWIEK 1         // w miejscu jest tylko kawalek dzwieku (nie klatka)

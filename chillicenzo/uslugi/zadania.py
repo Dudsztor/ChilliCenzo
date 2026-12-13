@@ -41,16 +41,12 @@ def ustaw_zadanie(film, ustawienia, folder=magazyn.FOLDER_MAGAZYNU, sciezka_mp3=
     return magazyn.zmien_film(film["plik"], folder, ustawienia=asdict(ustawienia))
 
 
-# zdjecia reportera jako jawne kopie (wektor cech liczy z nich proces twarzy), dopisuje je do listy kopie
-def kopie_zdjec_reportera(ustawienia, folder, kopie):
-    zdjecia = []
-    if ustawienia.rozmazuj_twarze:
-        for zdjecie in ustawienia.zdjecia_reportera:
-            kopia, czy_kopia = magazyn.odszyfruj_sciezke(zdjecie, folder)
-            zdjecia.append(kopia)
-            if czy_kopia:
-                kopie.append(kopia)
-    return zdjecia
+# zdjecia reportera dla procesu twarzy: zaszyfrowane pliki, proces sam odszyfrowuje je w pamieci
+# (bez jawnych kopii na dysku, patrz twarze.wektor_reportera)
+def zdjecia_reportera(ustawienia):
+    if not ustawienia.rozmazuj_twarze:
+        return []
+    return list(ustawienia.zdjecia_reportera)
 
 
 # przetworzenie zadania (krok 8-17) przez brokera (patrz potoki/broker/uruchom.py), postep = funkcja z procentem
@@ -65,9 +61,10 @@ def przetworz_zadanie(film, ustawienia, postep=None, folder=magazyn.FOLDER_MAGAZ
     start = time.time()
     nazwa_wyniku = uuid.uuid4().hex + "." + ustawienia.format_wyjscia
     # wynik powstaje najpierw jawnie w folderze tymczasowym, potem go szyfrujemy do magazynu
-    jawny_wynik = folder / magazyn.FOLDER_TYMCZASOWY / nazwa_wyniku
-    # jawne kopie oryginalu, MP3 i zdjec reportera (usuwamy je na koncu, tez po bledzie)
-    kopie = []
+    jawny_wynik = magazyn.folder_tymczasowy(folder) / nazwa_wyniku
+    jawny_wynik.parent.mkdir(parents=True, exist_ok=True)
+    # adresy jawnej tresci oryginalu i MP3 (cofamy je na koncu, tez po bledzie)
+    adresy = []
     # w logach tylko wewnetrzna nazwa pliku i parametry, bez nazwy z dysku uzytkownika
     log.info("Zadanie %s: start (%s s, %s), twarze=%s, tekst=%s, glos=%s (%+.1f poltonu), reporter: %d zdjec",
              plik, film.get("dlugosc"), film.get("rozdzielczosc"), ustawienia.rozmazuj_twarze,
@@ -75,18 +72,17 @@ def przetworz_zadanie(film, ustawienia, postep=None, folder=magazyn.FOLDER_MAGAZ
              len(ustawienia.zdjecia_reportera))
 
     try:
-        # ffmpeg i modele potrzebuja zwyklych plikow, wiec odszyfrowujemy kopie
-        kopia_filmu = magazyn.odszyfruj_kopie(plik, folder)
-        kopie.append(kopia_filmu)
-        kopia_dzwieku = None
+        # ffmpeg czyta jawny film z lokalnego adresu (odszyfrowanie w locie), na dysk nie trafia jawna kopia
+        adres_filmu = magazyn.wystaw(plik, folder)
+        adresy.append(adres_filmu)
+        adres_dzwieku = None
         if film.get("dzwiek"):
-            kopia_dzwieku = magazyn.odszyfruj_kopie(film["dzwiek"], folder)
-            kopie.append(kopia_dzwieku)
-
-        zdjecia = kopie_zdjec_reportera(ustawienia, folder, kopie)
+            adres_dzwieku = magazyn.wystaw(film["dzwiek"], folder)
+            adresy.append(adres_dzwieku)
 
         # cale przetwarzanie robi broker: film jako strumien RTSP, modele w osobnych procesach naraz
-        statystyki = przetworz_film(kopia_filmu, jawny_wynik, ustawienia, zdjecia, postep, kopia_dzwieku)
+        statystyki = przetworz_film(adres_filmu, jawny_wynik, ustawienia, zdjecia_reportera(ustawienia), postep,
+                                    adres_dzwieku)
         magazyn.zaszyfruj_wynik(jawny_wynik, nazwa_wyniku, folder)
     except Exception as blad:
         log.exception("Zadanie %s: blad po %.0f s", plik, time.time() - start)
@@ -97,8 +93,8 @@ def przetworz_zadanie(film, ustawienia, postep=None, folder=magazyn.FOLDER_MAGAZ
         magazyn.zmien_film(plik, folder, status=STATUS_OCZEKUJE, blad=str(blad))
         raise
     finally:
-        for kopia in kopie:
-            magazyn.usun_kopie(kopia)
+        for adres in adresy:
+            magazyn.cofnij(adres)
 
     czas_przetwarzania = time.time() - start
     log.info("Zadanie %s: gotowe w %.0f s, twarze: %d, klatki z tekstem: %d, wyciszenia: %d, slowa: %d",
@@ -225,7 +221,7 @@ def _nadawaj(ustawienia, zrodlo, uzytkownik, rozpoczeto, stan, zatrzymaj, folder
         serwer.uruchom()
     id_strumienia = uuid.uuid4().hex[:12]
     nazwa_wyniku = uuid.uuid4().hex + ".mp4"
-    jawny_wynik = folder / magazyn.FOLDER_TYMCZASOWY / nazwa_wyniku
+    jawny_wynik = magazyn.folder_tymczasowy(folder) / nazwa_wyniku
     jawny_wynik.parent.mkdir(parents=True, exist_ok=True)
     if zrodlo.zrodlo_rtsp is not None:
         adres = zrodlo.zrodlo_rtsp.strip()
@@ -254,23 +250,23 @@ def _nadawaj(ustawienia, zrodlo, uzytkownik, rozpoczeto, stan, zatrzymaj, folder
     if rozpoczeto is not None:
         rozpoczeto(wpis)
 
-    kopie = []
+    adresy = []
     zmiany = {}
     try:
-        kopia_filmu = kopia_dzwieku = None
+        adres_filmu = adres_dzwieku = None
         with contextlib.ExitStack() as ochrona:
             if zrodlo.film is not None:
                 # strumien nie zmienia statusu filmu, wiec oryginal (i MP3) chronimy przed retencja osobno,
                 # az strumien sie skonczy; tu tez wychodzi, jesli retencja zdazyla go juz usunac
                 film = ochrona.enter_context(magazyn.chron_przed_retencja(zrodlo.film["plik"], folder))
-                kopia_filmu = magazyn.odszyfruj_kopie(film["plik"], folder)
-                kopie.append(kopia_filmu)
+                # jawny film czytany z lokalnego adresu (odszyfrowanie w locie, bez kopii na dysku)
+                adres_filmu = magazyn.wystaw(film["plik"], folder)
+                adresy.append(adres_filmu)
                 if film.get("dzwiek"):
-                    kopia_dzwieku = magazyn.odszyfruj_kopie(film["dzwiek"], folder)
-                    kopie.append(kopia_dzwieku)
-            zdjecia = kopie_zdjec_reportera(ustawienia, folder, kopie)
+                    adres_dzwieku = magazyn.wystaw(film["dzwiek"], folder)
+                    adresy.append(adres_dzwieku)
             statystyki = przetworz_film(
-                kopia_filmu, jawny_wynik, ustawienia, zdjecia, None, kopia_dzwieku,
+                adres_filmu, jawny_wynik, ustawienia, zdjecia_reportera(ustawienia), None, adres_dzwieku,
                 rtsp_url=zrodlo.zrodlo_rtsp.strip() if zrodlo.zrodlo_rtsp else None,
                 wyjscie_rtsp=serwer.adres_publikacji(id_strumienia), stan=stan, zatrzymaj=zatrzymaj,
             )
@@ -295,8 +291,8 @@ def _nadawaj(ustawienia, zrodlo, uzytkownik, rozpoczeto, stan, zatrzymaj, folder
         zmiany = {"blad": ukryj_haslo(str(blad))}
     finally:
         magazyn.usun_kopie(jawny_wynik)
-        for kopia in kopie:
-            magazyn.usun_kopie(kopia)
+        for adres in adresy:
+            magazyn.cofnij(adres)
         czas = time.time() - start
         wpis = magazyn.zmien_strumien(
             id_strumienia, folder, status=STATUS_ZAKONCZONY, wynik_tymczasowy="",

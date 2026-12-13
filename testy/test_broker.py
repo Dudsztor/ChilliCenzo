@@ -313,6 +313,73 @@ def test_mowa_wielowatkowa_i_live_rura(tmp_path):
     assert abs(dominujaca_hz(4.5, 5.5) - 554) < 20
 
 
+# na zywo: obraz plynie, a dzwieku nie ma -> w jego miejsce idzie cisza (muxer nie czeka na dzwiek),
+# spozniony dzwiek z tych chwil przepada, a pozniejszy trafia na swoje miejsce
+def test_mowa_na_zywo_cisza_gdy_brak_dzwieku(tmp_path, monkeypatch):
+    import threading
+    import time
+    import types
+    import uuid
+    from chillicenzo.potoki.broker import pracownik
+
+    monkeypatch.setattr(pracownik, "CISZA_BEZ_DZWIEKU_S", 0.2)
+
+    class FakePolaczenie:
+        def __init__(self, bloki):
+            self.bloki = bloki
+
+        def dzwiek(self, miejsce):
+            return self.bloki[miejsce]
+
+    rura = rf"\\.\pipe\chillicenzo_test_cisza_{uuid.uuid4().hex[:8]}"
+    args = types.SimpleNamespace(
+        wynik=str(tmp_path / "mowa.json"), atrapy="tak", chunk_s=1.0, watki_audio=None, poltony=0.0,
+        opoznienie_s=6.0, rura_audio_wyj=rura, na_zywo=True, fps=10.0,
+    )
+    mowa = pracownik.Mowa(args, 320, 240)
+    odebrane = []
+
+    def czytaj_rure():
+        for _ in range(100):
+            try:
+                with open(rura, "rb") as f:
+                    odebrane.append(f.read())
+                return
+            except OSError:
+                time.sleep(0.02)
+
+    watek_czyt = threading.Thread(target=czytaj_rure, daemon=True)
+    watek_czyt.start()
+    try:
+        # zrodlo stoi (ani obrazu, ani dzwieku): ciszy nie przybywa, bo rozjechalaby dzwiek z obrazem
+        time.sleep(0.5)
+        assert mowa.cisza_s == 0.0
+        # 10 klatek (1 s) obrazu poszlo do kodera, dzwieku dalej nie ma
+        mowa.obraz(10)
+        koniec = time.time() + 5
+        while mowa.cisza_s < 1.0 and time.time() < koniec:
+            time.sleep(0.02)
+        assert mowa.cisza_s == pytest.approx(1.0)
+
+        # dzwiek przychodzi dopiero teraz: 4 s tonu, pierwsza sekunda jest juz zajeta przez cisze
+        t = np.arange(16000, dtype=np.float32) / 16000.0
+        blok = (0.3 * 32767 * np.sin(2 * np.pi * 440 * t)).astype(np.int16)
+        pol = FakePolaczenie([blok] * 4)
+        for nr in range(4):
+            mowa.przetworz(pol, nr, nr)
+        mowa.dokoncz()
+        watek_czyt.join(timeout=10)
+    finally:
+        mowa.zamknij()
+
+    wyj = np.frombuffer(b"".join(odebrane), dtype=np.float32)
+    assert len(wyj) == 4 * 16000  # 1 s ciszy + 3 s dzwieku: dlugosc sie zgadza, wiec dzwiek nie rozjezdza sie z obrazem
+    assert not wyj[:16000].any()
+    assert np.abs(wyj[16000:]).max() > 0.2
+    assert mowa.pominiete_s == pytest.approx(1.0)
+    assert mowa.cisza_s == pytest.approx(1.0)
+
+
 # dluzszy film (7 s) przez caly broker z chunk_s=3.0 i live muxingiem A/V -> MP3 + beep + rubberband
 def test_mowa_chunki_przez_brokera(tmp_path):
     wejscie = tmp_path / "wej7.mp4"

@@ -205,11 +205,11 @@ def test_retencja_w_oknie_archiwum(tmp_path, monkeypatch):
     okno.zegar_retencji.stop()
     archiwum = okno.zakladki.currentWidget()
     assert archiwum.tabela.item(0, 6).text() == "zaszyfrowany"
-    # udajemy, ze odtwarzacz gra jawna kopie oryginalu
+    # udajemy, ze odtwarzacz gra podglad oryginalu (zaszyfrowany plik podgladu w folderze tymczasowym)
     kopia = tmp_path / magazyn.FOLDER_TYMCZASOWY / "kopia.mp4"
     kopia.parent.mkdir()
     kopia.write_bytes(b"x")
-    archiwum.odtwarzacz.plik, archiwum.odtwarzacz.kopia = "oryginal.mp4", kopia
+    archiwum.odtwarzacz.plik, archiwum.odtwarzacz.podglad = "oryginal.mp4", kopia
 
     # przed uplywem retencji nic sie nie dzieje
     okno.sprawdz_retencje()
