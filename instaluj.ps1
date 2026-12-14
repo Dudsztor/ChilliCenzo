@@ -47,17 +47,56 @@ function Znajdz-Python {
     foreach ($cmd in Get-Command "python" -All -ErrorAction SilentlyContinue) {
         $kandydaci += , @($cmd.Source)
     }
+    # przenosny Python pobrany wczesniej przez Pobierz-Python
+    if (Test-Path $PythonPrzenosny) { $kandydaci += , @($PythonPrzenosny) }
     foreach ($k in $kandydaci) {
         if (Test-PythonWindows $k) { return , $k }
     }
     return $null
 }
 
+# Przenosny Python (oficjalna paczka NuGet od Python Software Foundation) do narzedzia\python.
+# Nie instaluje sie w systemie: nie zmienia PATH ani rejestru. Wersja i suma SHA-512 sa przypiete.
+$PythonWersja = "3.12.10"
+$PythonUrl = "https://api.nuget.org/v3-flatcontainer/python/$PythonWersja/python.$PythonWersja.nupkg"
+$PythonSha512 = "BBDA4DCF688A94211B62D50968A91B38F305D0B8D1ECD90269F74A86F8A0A4FCEBB7CA162A0753A47691EB3DF0C964009BD3D8194C6FD19AFAE8D5FD01E1CC0F"
+$FolderPythona = Join-Path $PSScriptRoot "narzedzia\python"
+$PythonPrzenosny = Join-Path $FolderPythona "tools\python.exe"
+
+function Pobierz-Python {
+    $paczka = Join-Path $env:TEMP "chillicenzo-python-$PythonWersja.zip"
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $staryPostep = $ProgressPreference
+    $ProgressPreference = "SilentlyContinue"   # pasek postepu w PowerShell 5.1 spowalnia pobieranie wielokrotnie
+    try {
+        Invoke-WebRequest -Uri $PythonUrl -OutFile $paczka -UseBasicParsing
+        $suma = (Get-FileHash -Path $paczka -Algorithm SHA512).Hash
+        if ($suma -ne $PythonSha512) {
+            throw "Pobrana paczka Pythona ma inna sume SHA-512 niz oczekiwana. Przerwano."
+        }
+        if (Test-Path $FolderPythona) { Remove-Item -Recurse -Force $FolderPythona }
+        New-Item -ItemType Directory -Force $FolderPythona | Out-Null
+        Expand-Archive -Path $paczka -DestinationPath $FolderPythona -Force
+    } finally {
+        $ProgressPreference = $staryPostep
+        Remove-Item -Force $paczka -ErrorAction SilentlyContinue
+    }
+    if (-not (Test-PythonWindows @($PythonPrzenosny))) {
+        throw "Pobrany Python nie uruchamia sie ($PythonPrzenosny)."
+    }
+}
+
 try {
     Write-Host "[1/6] Sprawdzanie narzedzi systemowych..."
     $pythonBazowy = Znajdz-Python
     if (-not $pythonBazowy) {
-        throw "Nie znaleziono natywnego Pythona Windows 3.11-3.14 (64-bit). Python z MSYS2/Cygwin nie jest obslugiwany. Zainstaluj Pythona z python.org lub Microsoft Store."
+        Write-Host "Brak Pythona 3.11-3.14 w systemie - pobieranie przenosnego Pythona $PythonWersja (ok. 14 MB) do narzedzia\python..."
+        try {
+            Pobierz-Python
+        } catch {
+            throw "Nie znaleziono Pythona 3.11-3.14 i nie udalo sie pobrac przenosnego ($_). Zainstaluj Pythona z python.org i uruchom ponownie."
+        }
+        $pythonBazowy = @($PythonPrzenosny)
     }
     Write-Host "Uzywany Python: $($pythonBazowy -join ' ')"
 
@@ -72,8 +111,12 @@ try {
     Sprawdz-Polecenie "ffmpeg" "Zainstaluj pelna wersje FFmpeg (z librubberband) i dodaj do PATH."
     Sprawdz-Polecenie "ffprobe" "Zainstaluj FFmpeg (ffprobe) i dodaj do PATH."
 
-    if (-not (Get-Command "gcc" -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\msys64\ucrt64\bin\gcc.exe")) {
-        Write-Warning "Nie znaleziono gcc (MSYS2 UCRT64). Do kompilacji brokera zainstaluj MSYS2 (np. winget install MSYS2.MSYS2) i: pacman -S mingw-w64-ucrt-x86_64-gcc"
+    # gcc jest potrzebny tylko wtedy, gdy nie ma gotowych programow brokera (albo zmieniono ich zrodla)
+    $brakProgramow = @("broker", "producent", "cenzor", "wyjscie") | Where-Object {
+        -not (Test-Path (Join-Path $PSScriptRoot "chillicenzo\potoki\broker\bin\$_.exe"))
+    }
+    if ($brakProgramow -and -not (Get-Command "gcc" -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\msys64\ucrt64\bin\gcc.exe")) {
+        Write-Warning "Brak gotowych programow brokera i nie znaleziono gcc (MSYS2 UCRT64). Do kompilacji brokera zainstaluj MSYS2 (np. winget install MSYS2.MSYS2) i: pacman -S mingw-w64-ucrt-x86_64-gcc"
     }
 
     Write-Host "[2/6] Tworzenie srodowiska .venv..."
