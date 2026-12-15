@@ -94,7 +94,7 @@
 
 ChilliCenzo to desktopowy system cenzury danych w materiałach wideo: rozmazuje twarze i tekst
 w kadrze, zmienia głos i zagłusza wypowiedziane dane osobowe. Dokument opisuje wymagania, które
-program faktycznie spełnia w stanie z gałęzi \kod{retinaface}, oraz technologie i sposób działania.
+program faktycznie spełnia, oraz technologie i sposób działania.
 
 \newpage
 
@@ -268,8 +268,9 @@ Z-02 & Całe przetwarzanie odbywa się lokalnie. Nagrania, zdjęcia i transkrypc
   komputer. \\
 Z-03 & Internet jest potrzebny tylko przy instalacji i pierwszym użyciu, do pobrania modeli i narzędzi
   (RetinaFace, buffalo\_l, Whisper, whisper.cpp, modele spaCy, MediaMTX). \\
-Z-04 & Na komputerze są zainstalowane: Python 3.11--3.14 oraz gcc (MSYS2) do zbudowania programów
-  brokera. FFmpeg z ffprobe też jest wymagany; gdy go brakuje, instalator doinstalowuje go przez winget. \\
+Z-04 & Aplikacja potrzebuje Pythona 3.11--3.14 oraz FFmpeg z ffprobe. Gdy ich brakuje, instalator
+  pobiera przenośnego Pythona i doinstalowuje FFmpeg przez winget. Programy brokera są dołączone jako
+  gotowe pliki; gcc (MSYS2) jest potrzebny tylko do ich przebudowania. \\
 Z-05 & Komputer ma kartę graficzną zgodną z DirectML (NVIDIA, AMD lub Intel). Bez niej modele liczą na
   procesorze, wolniej. \\
 Z-06 & Potok rezerwuje pamięć współdzieloną na bufor klatek 4K, niezależnie od pamięci modeli. \\
@@ -891,7 +892,8 @@ przechodzi do 30 klatek 4K na sekundę.
 Interfejs desktopowy & PySide6 (Qt 6) & okna, zakładki, wątki \kod{QThread} dla długich operacji,
   odtwarzacz wideo, zdarzenia dostępności dla czytników ekranu \\
 Orkiestracja potoku & C (gcc z MSYS2), WinAPI & \kod{broker.exe}, \kod{producent.exe}, \kod{cenzor.exe},
-  \kod{wyjscie.exe}; pamięć współdzielona, nazwane rury, IOCP; kompilowane automatycznie przy starcie \\
+  \kod{wyjscie.exe}; pamięć współdzielona, nazwane rury, IOCP; dołączone jako gotowe pliki, przebudowywane po zmianie
+  źródeł \\
 Wykrywanie twarzy & RetinaFace MobileNetV2 (ONNX) & własna implementacja detektora w \kod{retinaface.py};
   ramki i pięć punktów twarzy \\
 Rozpoznawanie reportera & InsightFace \kod{buffalo_l} (ArcFace) & wektor cech twarzy do porównania ze
@@ -911,8 +913,9 @@ Szyfrowanie & \kod{cryptography} (AES-256-GCM) & magazyn plików i list \\
 Hasła i 2FA & \kod{hashlib.scrypt}, \kod{hmac}, \kod{secrets}; TOTP wg RFC 6238 & skróty haseł, kody
   jednorazowe zgodne z popularnymi aplikacjami uwierzytelniającymi \\
 Kod QR do parowania 2FA & \kod{qrcode} & adres \kod{otpauth://} jako kod QR przy konfiguracji konta \\
-Instalacja & PowerShell (\kod{instaluj.ps1}), \kod{uruchom.bat} & środowisko \kod{.venv}, paczki, modele,
-  whisper.cpp, MediaMTX \\
+Uruchamianie i instalacja & \kod{ChilliCenzo.exe} (uruchamiacz w C), \kod{uruchom.bat}, PowerShell
+  (\kod{instaluj.ps1}) & start bez okna konsoli; przy pierwszym uruchomieniu środowisko \kod{.venv},
+  przenośny Python, paczki, modele, whisper.cpp, MediaMTX \\
 \bottomrule
 \end{longtable}
 

@@ -125,9 +125,7 @@ Role są rozdzielone celowo: osoba, która konfiguruje system, nie ogląda nieoc
 
 \begin{itemize}
   \item komputer z systemem Windows,
-  \item Python w wersji od 3.11 do 3.14 (z python.org albo ze sklepu Microsoft),
-  \item kompilator gcc z pakietu MSYS2 -- aplikacja buduje nim część programu przy pierwszym uruchomieniu,
-  \item FFmpeg z programem ffprobe -- jeśli go nie ma, instalator doinstaluje go sam,
+  \item kilka GB wolnego miejsca na dysku na biblioteki i modele,
   \item karta graficzna NVIDIA, AMD lub Intel (zalecana); bez niej aplikacja działa na procesorze, ale
         wolniej,
   \item telefon z aplikacją uwierzytelniającą, np. Google Authenticator, Microsoft Authenticator lub
@@ -135,32 +133,31 @@ Role są rozdzielone celowo: osoba, która konfiguruje system, nie ogląda nieoc
   \item połączenie z internetem przy instalacji i pierwszym użyciu (pobierane są modele i narzędzia).
 \end{itemize}
 
-Kompilator gcc instaluje się w dwóch krokach. Najpierw w wierszu poleceń Windows:
-
-\begin{verbatim}
-winget install MSYS2.MSYS2
-\end{verbatim}
-
-a potem w oknie ,,MSYS2 UCRT64'':
-
-\begin{verbatim}
-pacman -S mingw-w64-ucrt-x86_64-gcc
-\end{verbatim}
+Niczego nie trzeba instalować ręcznie. Jeśli na komputerze nie ma Pythona, instalator pobierze
+jego przenośną wersję do folderu aplikacji (bez zmian w systemie), a brakujący FFmpeg doinstaluje sam.
 
 \subsection{Pierwsze uruchomienie}
 
 \begin{enumerate}
-  \item Otwórz folder aplikacji i uruchom plik \kod{uruchom.bat} (dwukrotne kliknięcie).
-  \item Przy pierwszym uruchomieniu skrypt sam przygotuje środowisko: utworzy folder \kod{.venv},
-        zainstaluje biblioteki i pobierze modele. Trwa to od kilku do kilkunastu minut. Nie zamykaj okna
-        konsoli.
+  \item Otwórz folder aplikacji i kliknij dwukrotnie plik \kod{ChilliCenzo.exe}.
+  \item Przy pierwszym uruchomieniu pojawi się pytanie o zgodę na pobranie i instalację składników
+        programu (Python, biblioteki i modele, kilka GB). Kliknij \gui{OK}.
+  \item Otworzy się okno konsoli z postępem instalacji. Trwa ona od kilku do kilkunastu minut i wymaga
+        połączenia z internetem. Nie zamykaj tego okna.
   \item Po zakończeniu instalacji aplikacja uruchomi się sama i poprosi o utworzenie konta
         administratora (rozdział~\ref{sec:pierwsze-konto}).
 \end{enumerate}
 
-Każde następne uruchomienie to ponowne otwarcie \kod{uruchom.bat}; instalacja już się nie powtarza.
-Pierwsze zadanie po instalacji może trwać dłużej, bo część modeli pobiera się dopiero przy pierwszym
-użyciu.
+Każde następne uruchomienie to dwukrotne kliknięcie \kod{ChilliCenzo.exe}; aplikacja otwiera się od
+razu, bez okna konsoli, a instalacja już się nie powtarza. Pierwsze zadanie po instalacji może trwać
+dłużej, bo część modeli pobiera się dopiero przy pierwszym użyciu.
+
+Plik \kod{ChilliCenzo.exe} musi pozostać w folderze aplikacji, obok pliku \kod{app.py}. Jeśli chcesz
+uruchamiać aplikację z pulpitu, utwórz do niego skrót (prawy przycisk myszy, \gui{Utwórz skrót})
+i przenieś na pulpit skrót, a nie sam plik.
+
+Aplikację można też uruchomić plikiem \kod{uruchom.bat}. Działa tak samo, ale przez cały czas pracy
+pokazuje okno konsoli z komunikatami programu.
 
 % =====================================================================
 \section{Logowanie i konto}
@@ -617,8 +614,12 @@ Twarz albo napis nie zostały zamazane & Odrzuć wynik i przetwórz film ponowni
   rozdzielczości wyniku; drobny tekst jest lepiej wykrywany na większym obrazie. \\
 Przetwarzanie zakończyło się błędem & Film wrócił do statusu OCZEKUJE. Przeczytaj opis błędu
   w zakładce \gui{Nowe zadanie} i uruchom zadanie jeszcze raz. \\
-Komunikat o braku kompilatora gcc & Zainstaluj MSYS2 i gcc według rozdziału o instalacji, potem uruchom
-  aplikację ponownie. \\
+Komunikat ,,Nie znaleziono pliku app.py'' & Plik \kod{ChilliCenzo.exe} został przeniesiony poza
+  folder aplikacji. Przenieś go z powrotem i na pulpicie używaj skrótu. \\
+Instalacja nie powiodła się & Okno konsoli zostaje otwarte z komunikatem błędu. Sprawdź połączenie
+  z internetem i wolne miejsce na dysku, potem uruchom \kod{ChilliCenzo.exe} jeszcze raz. \\
+Komunikat ,,Aplikacja zakończyła się błędem'' & Szczegóły są w plikach
+  \texttt{logi\textbackslash uruchomienie.log} i \texttt{logi\textbackslash chillicenzo.log}. \\
 Nie można przetworzyć filmu -- ,,oryginał został usunięty'' & Minął czas przechowywania. Wgraj film
   jeszcze raz. \\
 Przetwarzanie jest bardzo wolne & Bez obsługiwanej karty graficznej modele liczą na procesorze. Wybierz

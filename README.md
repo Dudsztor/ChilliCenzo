@@ -12,11 +12,18 @@ i wycisza wypowiedziane dane osobowe. Aplikacja desktopowa w Pythonie i PySide6.
 
 ### Szybka instalacja i uruchomienie (Windows — 1 krok)
 
-Po zainstalowaniu Pythona (`3.11–3.14`) i gcc z [MSYS2](https://www.msys2.org/):
-
-- **Dwuklik / CMD:** uruchom `uruchom.bat`
+- **Dwuklik:** uruchom `ChilliCenzo.exe` (bez okna konsoli; przy pierwszym uruchomieniu pyta o zgodę i instaluje wszystko)
+- **CMD:** uruchom `uruchom.bat`
 - **Git Bash:** uruchom `./uruchom.sh`
 - **Sama instalacja w PowerShell:** `.\instaluj.ps1`
+
+Python i gcc nie są wymagane: gdy w systemie nie ma Pythona `3.11–3.14`, instalator pobiera przenośnego
+(oficjalna paczka NuGet, do `narzedzia/python/`, bez zmian w systemie), a programy brokera są dołączone
+jako gotowe pliki w `chillicenzo/potoki/broker/bin/`.
+
+`ChilliCenzo.exe` musi leżeć w folderze programu (obok `app.py`). Błędy startu aplikacji zapisuje do
+`logi/uruchomienie.log`. Po zmianie `skrypty/uruchamiacz.c` albo źródeł brokera przebuduj pliki exe
+poleceniem `python skrypty\zbuduj_exe.py` (do tego potrzebny jest gcc z MSYS2).
 
 Przy pierwszym uruchomieniu skrypt sam utworzy `.venv`, w razie potrzeby doinstaluje `Gyan.FFmpeg` przez `winget`, zainstaluje zależności razem z `onnxruntime-directml`, pobierze modele spaCy `pl_core_news_lg` i `en_core_web_md` (mowa po polsku i po angielsku) oraz przygotuje `whisper.cpp` (Vulkan), po czym otworzy aplikację. Aplikacja sprawdza i pobiera binarki Vulkan również automatycznie w tle przy starcie `app.py` (jeśli nie wykryje CUDA).
 
@@ -37,7 +44,8 @@ python -m spacy download pl_core_news_lg
 python -m spacy download en_core_web_md
 ```
 
-Broker (programy w C) kompiluje się sam przy pierwszym zadaniu, potrzebny jest gcc z [MSYS2](https://www.msys2.org/)
+Broker (programy w C) jest dołączony jako gotowe pliki exe. Po zmianie źródeł kompiluje się sam przy starcie
+aplikacji, do tego potrzebny jest gcc z [MSYS2](https://www.msys2.org/)
 (`pacman -S mingw-w64-ucrt-x86_64-gcc`, w PATH albo w `C:\msys64\ucrt64\bin`).
 
 InsightFace i faster-whisper ciągną ze sobą zwykły `onnxruntime`, który nadpisuje wersję na kartę
