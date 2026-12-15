@@ -8,6 +8,7 @@
 # zeby rozmycie nie mrugalo (WF-10)
 
 import logging
+import os
 import re
 import time
 from collections import deque
@@ -62,9 +63,120 @@ MIN_PROPORCJA = 2
 # najwieksza przerwa miedzy linijkami w bloku (czesc wysokosci linijki)
 ODSTEP_LINIJEK = 1.5
 
+# --- sledzenie ramek miedzy wykryciami (szybki ruch kamery) ---
+# tekst szukamy co CO_ILE_KLATEK klatek, a przy szybkim ruchu kamery napis (np. tablica) w tym czasie
+# przejezdza przez pol kadru i wychodzil poza ramke z wykrycia; dlatego mierzymy ruch calego obrazu
+# miedzy kazdymi dwiema klatkami i przesuwamy ramki z wykryc razem z nim
+# dluzszy bok pomniejszonej jasnosci do mierzenia ruchu (4K -> 480x270, ok. 2 ms na klatke)
+BOK_RUCHU = 480
+# ponizej tej pewnosci pomiar ruchu uznajemy za zly (np. obraz rozmazany ruchem) i bierzemy poprzedni
+PROG_RUCHU = 0.05
+# dodatkowy zapas ramki: czesc przesuniecia od wykrycia (kamera to nie tylko przesuw: obrot, zoom, glebia)
+ZAPAS_PRZESUNIECIA = 0.15
+MAKS_ZAPAS_WYSOKOSCI = 4
+# i czesc predkosci kamery w tej klatce (rozmycie ruchem, niedokladny pomiar)
+ZAPAS_PREDKOSCI = 0.5
+# napis z wykrycia przed klatka i po niej uznajemy za ten sam, jak ma podobny rozmiar i jest najwyzej
+# tyle wysokosci od siebie; wtedy rozmazujemy tez cala droge miedzy nimi (napis ruszajacy sie sam, np. auto)
+ODLEGLOSC_PARY = 4
+
+
+# ruch obrazu miedzy kolejnymi klatkami (przesuniecie tresci w pikselach pelnej klatki)
+class RuchKamery:
+    def __init__(self, bok=BOK_RUCHU):
+        self.bok = bok
+        self.poprzednia = None
+        self.okno = None
+        self.ostatni = (0.0, 0.0)
+
+    # jasnosc = obraz w odcieniach szarosci (np. plaszczyzna Y z yuv420p), zwraca (dx, dy, czy_pewny)
+    def zmierz(self, jasnosc):
+        wys, szer = jasnosc.shape[:2]
+        krok = max(1, round(max(wys, szer) / self.bok))
+        # co krok-ty piksel zamiast skalowania: ok. 0,3 ms zamiast kilku, a do mierzenia przesuwu wystarcza
+        mala = np.ascontiguousarray(jasnosc[::krok, ::krok]).astype(np.float32)
+        poprzednia, self.poprzednia = self.poprzednia, mala
+        if poprzednia is None or poprzednia.shape != mala.shape:
+            return 0.0, 0.0, True
+        if self.okno is None or self.okno.shape != mala.shape:
+            self.okno = cv2.createHanningWindow((mala.shape[1], mala.shape[0]), cv2.CV_32F)
+        (dx, dy), pewnosc = cv2.phaseCorrelate(poprzednia, mala, self.okno)
+        if pewnosc < PROG_RUCHU:
+            # niepewny pomiar: kamera zwykle jedzie dalej tak samo
+            return self.ostatni[0], self.ostatni[1], False
+        self.ostatni = (dx * krok, dy * krok)
+        return self.ostatni[0], self.ostatni[1], True
+
+
+# czy ramka b lezy cala w ramce a
+def zawiera(a, b):
+    return a[0] <= b[0] and a[1] <= b[1] and a[2] >= b[2] and a[3] >= b[3]
+
+
+# bez powtorek i bez ramek lezacych w calosci w innych (wiadomosc do cenzora miesci MAKS_RAMEK ramek,
+# a jak ich jest wiecej, zamazujemy cala klatke)
+def uprosc_ramki(ramki):
+    unikalne = []
+    for r in ramki:
+        if r not in unikalne:
+            unikalne.append(r)
+    return [r for i, r in enumerate(unikalne)
+            if not any(j != i and zawiera(inna, r) for j, inna in enumerate(unikalne))]
+
+
+# gdzie liczymy odczyt (rozpoznawanie liter w znalezionych ramkach): "cpu" albo "karta"
+# zmienna CHILLICENZO_ODCZYT_TEKSTU nadpisuje
+# karta: w pelnym potoku 1080p sam odczyt trwa tyle samo (czeka na karte, ktora zajmuje wykrywanie tekstu),
+# ale procesor jest mniej zajety, wiec twarze licza sie ok. 20 zamiast 25 ms na klatke (caly film 64-65 s
+# zamiast ok. 67 s); odczytane napisy te same co na procesorze
+ODCZYT_TEKSTU = os.environ.get("CHILLICENZO_ODCZYT_TEKSTU", "karta")
+# odczyt na karcie: DirectML przelicza model przy kazdym nowym rozmiarze wejscia, wiec dajemy mu tylko
+# kilka stalych: szerokosc zawsze MAKS_DLUGOSC_ODCZYTU wysokosci (wycinki i tak tak przycinamy),
+# i zawsze jeden wycinek naraz: na DirectML porcja 1 to ok. 8,5 ms, a porcja 2 juz ok. 55 ms (RTX 3060)
+WYSOKOSC_ODCZYTU = 48
+
+
+# model odczytu RapidOCR na karcie, podstawiany za jego sesje na procesorze (reszta RapidOCR bez zmian)
+class OdczytNaKarcie:
+    def __init__(self, sesja_cpu, gpu_id=None):
+        import onnxruntime as ort
+        import rapidocr_onnxruntime
+
+        self.sesja_cpu = sesja_cpu
+        self.szerokosc = WYSOKOSC_ODCZYTU * MAKS_DLUGOSC_ODCZYTU
+        sciezka = Path(rapidocr_onnxruntime.__file__).parent / "models" / "ch_PP-OCRv4_rec_infer.onnx"
+        opcje = ort.SessionOptions()
+        opcje.log_severity_level = 3
+        opcje.enable_mem_pattern = False
+        opcje.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        self.sesja = ort.InferenceSession(
+            str(sciezka), sess_options=opcje,
+            providers=[("DmlExecutionProvider", {"device_id": pobierz_id_karty(gpu_id)}), "CPUExecutionProvider"],
+        )
+        self.wejscie = self.sesja.get_inputs()[0].name
+        # rozgrzanie (kompilacja modelu na karcie)
+        self.licz(np.zeros((1, 3, WYSOKOSC_ODCZYTU, self.szerokosc), np.float32))
+
+    def licz(self, wycinek):
+        with BLOKADA_KARTY:
+            return self.sesja.run(None, {self.wejscie: wycinek})[0]
+
+    # tak jak sesja RapidOCR: porcja (n, 3, 48, szer) -> [wynik (n, ...)]
+    def __call__(self, porcja):
+        n, _, wys, szer = porcja.shape
+        if wys != WYSOKOSC_ODCZYTU or szer > self.szerokosc:
+            return self.sesja_cpu(porcja)  # nietypowy rozmiar: lepiej procesor niz nowa kompilacja na karcie
+        # dopelnienie zerami: tak samo dopelnia RapidOCR (0 = szary po normalizacji)
+        pelna = np.zeros((1, 3, WYSOKOSC_ODCZYTU, self.szerokosc), np.float32)
+        wyniki = []
+        for i in range(n):
+            pelna[0, :, :, :szer] = porcja[i]
+            wyniki.append(self.licz(pelna))
+        return [np.concatenate(wyniki)]
+
 
 # wczytanie modelu (jest w paczce rapidocr_onnxruntime, nic sie nie pobiera)
-def zrob_detektor_tekstu(gpu_id=None):
+def zrob_detektor_tekstu(gpu_id=None, odczyt=None):
     try:
         from rapidocr_onnxruntime import RapidOCR
     except ImportError:
@@ -81,7 +193,15 @@ def zrob_detektor_tekstu(gpu_id=None):
     # wiec sesja wykrywania z RapidOCR jest na procesorze i nieuzywana (bierzemy z niej tylko obrobke wyniku)
     # odczyt na procesorze: dla 1-2 malych wycinkow jest tak samo szybki, a nie zajmuje karty
     # (na karcie kazdy wycinek o innej szerokosci to nowe przeliczanie modelu przez DirectML)
-    return DetektorTekstu(utworz, gpu_id=gpu_id)
+    # odczyt="karta": stale rozmiary wejscia (OdczytNaKarcie), bo w pelnym potoku procesor jest zajety
+    # i odczyt na nim trwal 2-4 razy dluzej niz sam
+    detektor = DetektorTekstu(utworz, gpu_id=gpu_id)
+    if (odczyt or os.environ.get("CHILLICENZO_ODCZYT_TEKSTU", ODCZYT_TEKSTU)) == "karta":
+        odczyt_fn = getattr(detektor.ocr, "text_rec", None)
+        if odczyt_fn is not None and hasattr(odczyt_fn, "session"):
+            odczyt_fn.session = OdczytNaKarcie(odczyt_fn.session, gpu_id=gpu_id)
+            log.info("Odczyt tekstu: karta graficzna")
+    return detektor
 
 
 # model wykrywania z RapidOCR, ktory przyjmuje zwykla klatke (bajty 0-255, wiersze x kolumny x BGR)
@@ -393,9 +513,15 @@ def kopia_do_tekstu(klatka):
 # dwoch, bo jedno wykrywanie moze nie zlapac tekstu (np. kartka rozmazana w ruchu)
 # dwa watki: wykrywanie (karta) i odczyt (procesor), wiec karta szuka tekstu na nastepnej klatce,
 # a w tym czasie procesor czyta poprzednia (po kolei ok. 130 ms na wykrycie, tak ok. 75 ms)
+# ramki z wykryc przesuwamy razem z ruchem obrazu do kazdej klatki (patrz RuchKamery)
 class TekstWTle:
-    def __init__(self, detektor):
+    # rozmiar = (szer, wys) pelnej klatki: ramki przesuniete poza kadr przycinamy (None = bez przycinania)
+    def __init__(self, detektor, rozmiar=None):
         self.detektor = detektor
+        self.rozmiar = rozmiar
+        self.pozycje = {}  # nr klatki -> laczne przesuniecie tresci od poczatku filmu (x, y)
+        self.predkosci = {}  # nr klatki -> przesuniecie tresci wzgledem poprzedniej klatki (piksele)
+        self.pozycja = (0.0, 0.0)
         self.watek = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tekst")
         self.watek_odczytu = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tekst-odczyt")
         self.pamiec = PamiecOdczytow()
@@ -409,8 +535,14 @@ class TekstWTle:
     # klatka = ta, ktora zapiszemy (moze miec juz rozmyte twarze)
     # oryginal = ta sama klatka przed rozmyciem twarzy (moze byc zmniejszona), na niej szukamy tekstu
     # skala = ile razy oryginal jest mniejszy od klatki (patrz kopia_do_tekstu)
+    # przesuniecie = (dx, dy) tresci wzgledem poprzedniej klatki w pikselach pelnej klatki (RuchKamery),
+    # None = obraz stoi
     # zwraca liste gotowych klatek (nr, klatka, ramki tekstu)
-    def dodaj(self, nr, klatka, oryginal, skala=1.0):
+    def dodaj(self, nr, klatka, oryginal, skala=1.0, przesuniecie=None):
+        dx, dy = przesuniecie if przesuniecie is not None else (0.0, 0.0)
+        self.pozycja = (self.pozycja[0] + dx, self.pozycja[1] + dy)
+        self.pozycje[nr] = self.pozycja
+        self.predkosci[nr] = float(np.hypot(dx, dy))
         if nr % CO_ILE_KLATEK == 0:
             znalezione = self.watek.submit(self.znajdz, oryginal)
             self.wykrycia[nr] = self.watek_odczytu.submit(self.wybierz, znalezione, oryginal, skala)
@@ -462,19 +594,76 @@ class TekstWTle:
                 if not self.wykrycia[nastepne].done() and len(self.kolejka) <= MAKS_KOLEJKA:
                     break  # jeszcze sie liczy, a w kolejce jest miejsce, wiec nie blokujemy
 
-            # ramki z wykryc niedawno przed klatka i z dwoch nastepnych po niej
+            # ramki z wykryc niedawno przed klatka i z dwoch nastepnych po niej, przesuniete do tej klatki
             # result() czeka, jak wynik jeszcze sie liczy (i przekazuje blad z watku)
             ramki = []
-            for nr_wykrycia, wykrycie in self.wykrycia.items():
+            przed, po = [], []  # ramki z ostatniego wykrycia przed klatka i pierwszego po niej
+            for nr_wykrycia in sorted(self.wykrycia):
                 if nr - CO_ILE_KLATEK - PAMIEC_KLATEK <= nr_wykrycia <= nastepne:
-                    ramki += wykrycie.result()
+                    przesuniete = [self.przenies(r, nr_wykrycia, nr) for r in self.wykrycia[nr_wykrycia].result()]
+                    ramki += przesuniete
+                    if nr_wykrycia <= nr:
+                        przed = przesuniete
+                    elif not po:
+                        po = przesuniete
+            ramki += self.drogi(przed, po)
             self.kolejka.popleft()
-            wynik.append((nr, klatka, ramki))
+            wynik.append((nr, klatka, uprosc_ramki(self.przytnij(ramki))))
 
-            # starych wykryc juz nikt nie bedzie potrzebowal
+            # starych wykryc i pozycji juz nikt nie bedzie potrzebowal
+            granica = nr - CO_ILE_KLATEK - PAMIEC_KLATEK
             for nr_wykrycia in list(self.wykrycia):
-                if nr_wykrycia < nr - CO_ILE_KLATEK - PAMIEC_KLATEK:
+                if nr_wykrycia < granica:
                     del self.wykrycia[nr_wykrycia]
+            for nr_klatki in [n for n in self.pozycje if n < granica]:
+                del self.pozycje[nr_klatki]
+                del self.predkosci[nr_klatki]
+        return wynik
+
+    # ramka z wykrycia na klatce z_nr przesunieta tak jak obraz do klatki do_nr, z zapasem na niedokladnosc
+    def przenies(self, ramka, z_nr, do_nr):
+        x1, y1, x2, y2 = ramka
+        poczatek = self.pozycje.get(z_nr, self.pozycja)
+        koniec = self.pozycje.get(do_nr, self.pozycja)
+        dx, dy = koniec[0] - poczatek[0], koniec[1] - poczatek[1]
+        if dx == 0 and dy == 0 and self.predkosci.get(do_nr, 0.0) == 0:
+            return [x1, y1, x2, y2]
+        # zapas od przesuniecia najwyzej MAKS_ZAPAS_WYSOKOSCI wysokosci napisu (inaczej przy dlugim szybkim
+        # przejezdzie tablica rozmazywalaby sie na pol kadru)
+        zapas = min(ZAPAS_PRZESUNIECIA * float(np.hypot(dx, dy)), MAKS_ZAPAS_WYSOKOSCI * max(1, y2 - y1))
+        zapas += ZAPAS_PREDKOSCI * self.predkosci.get(do_nr, 0.0)
+        return [round(x1 + dx - zapas), round(y1 + dy - zapas), round(x2 + dx + zapas), round(y2 + dy + zapas)]
+
+    # napis widoczny w wykryciu przed klatka i po niej, ale w innym miejscu (rusza sie sam, np. jadace auto):
+    # rozmazujemy cala droge miedzy tymi miejscami, bo w tej klatce jest gdzies pomiedzy
+    @staticmethod
+    def drogi(przed, po):
+        wynik = []
+        for a in przed:
+            for b in po:
+                wys = max(a[3] - a[1], b[3] - b[1], 1)
+                szer_a, szer_b = max(1, a[2] - a[0]), max(1, b[2] - b[0])
+                wys_a, wys_b = max(1, a[3] - a[1]), max(1, b[3] - b[1])
+                if max(szer_a, szer_b) > 1.5 * min(szer_a, szer_b) or max(wys_a, wys_b) > 1.5 * min(wys_a, wys_b):
+                    continue
+                if (abs((a[0] + a[2]) - (b[0] + b[2])) / 2 > ODLEGLOSC_PARY * wys
+                        or abs((a[1] + a[3]) - (b[1] + b[3])) / 2 > ODLEGLOSC_PARY * wys):
+                    continue
+                droga = [min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])]
+                if droga != a and droga != b:
+                    wynik.append(droga)
+        return wynik
+
+    # ramki przesuniete poza kadr przycinamy, a te calkiem poza nim wyrzucamy
+    def przytnij(self, ramki):
+        if self.rozmiar is None:
+            return ramki
+        szer, wys = self.rozmiar
+        wynik = []
+        for x1, y1, x2, y2 in ramki:
+            x1, y1, x2, y2 = max(0, x1), max(0, y1), min(szer, x2), min(wys, y2)
+            if x2 > x1 and y2 > y1:
+                wynik.append([x1, y1, x2, y2])
         return wynik
 
 
