@@ -112,6 +112,8 @@ def test_audio_engine_z_transcriber_i_mock_http(monkeypatch):
         klient.port = port
         klient.sample_rate = 16000
         klient.temperature = 0.0
+        klient.language = "auto"
+        klient.jezyk = "pl"
         klient._zamkniety = False
         klient._proces = types.SimpleNamespace(poll=lambda: None, terminate=lambda: None, wait=lambda timeout=None: 0, stderr=None)
 
@@ -124,6 +126,49 @@ def test_audio_engine_z_transcriber_i_mock_http(monkeypatch):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+# whisper-server sam wybiera jezyk: polski i angielski bierzemy od razu, przy innym pytamy jeszcze raz
+def test_jezyk_z_odpowiedzi_serwera():
+    assert whisper_vulkan.jezyk_z_odpowiedzi({"language": "english"}) == ("en", True)
+    assert whisper_vulkan.jezyk_z_odpowiedzi({"detected_language": "Polish", "language": "english"}) == ("pl", True)
+    # jezyk spoza naszych dwoch: lepszy z nich wedlug prawdopodobienstw, a bez nich poprzedni
+    odpowiedz = {"language": "russian", "language_probabilities": {"ru": 0.6, "en": 0.3, "pl": 0.1}}
+    assert whisper_vulkan.jezyk_z_odpowiedzi(odpowiedz) == ("en", False)
+    assert whisper_vulkan.jezyk_z_odpowiedzi({"language": "russian"}, poprzedni="en") == ("en", False)
+    assert whisper_vulkan.jezyk_z_odpowiedzi({}) == ("pl", False)
+
+
+# klient pyta serwer o jezyk "auto", a przy jezyku spoza polskiego i angielskiego liczy kawalek jeszcze raz
+def test_klient_vulkan_wybiera_jezyk(monkeypatch):
+    klient = whisper_vulkan.WhisperVulkanClient.__new__(whisper_vulkan.WhisperVulkanClient)
+    klient.sample_rate = 16000
+    klient.language = "auto"
+    klient.jezyk = "pl"
+    klient._proces = types.SimpleNamespace(poll=lambda: None)
+    pytania = []
+    odpowiedzi = {
+        "auto": {"language": "english", "words": [{"word": " hello", "start": 0.0, "end": 0.4}]},
+        "en": {"language": "english", "words": [{"word": " again", "start": 0.0, "end": 0.4}]},
+    }
+
+    def zapytaj(wav, jezyk):
+        pytania.append(jezyk)
+        return odpowiedzi[jezyk]
+
+    monkeypatch.setattr(klient, "_zapytaj", zapytaj)
+    slowa = klient.transcribe_pcm(np.zeros(1600, np.float32), word_token_cls=WordToken)
+    assert (pytania, klient.jezyk, slowa[0].word) == (["auto"], "en", " hello")
+
+    # serwer "uslyszal" rosyjski: drugie pytanie w jezyku poprzedniego kawalka
+    odpowiedzi["auto"] = {"language": "russian", "words": [{"word": " привет", "start": 0.0, "end": 0.4}]}
+    slowa = klient.transcribe_pcm(np.zeros(1600, np.float32), word_token_cls=WordToken)
+    assert (pytania, klient.jezyk, slowa[0].word) == (["auto", "auto", "en"], "en", " again")
+
+    # jezyk ustawiony na sztywno: bez zgadywania
+    klient.language = "en"
+    klient.transcribe_pcm(np.zeros(1600, np.float32), word_token_cls=WordToken)
+    assert pytania[-1] == "en" and len(pytania) == 4
 
 
 def test_trojstopniowy_wybor_backendu(monkeypatch):
