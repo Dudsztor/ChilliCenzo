@@ -10,6 +10,7 @@
 
 import _winapi
 import ctypes
+import hashlib
 import json
 import logging
 import os
@@ -106,14 +107,25 @@ def gcc():
     raise BladBrokera("Brak kompilatora gcc (MSYS2) do zbudowania brokera. Zainstaluj go według README.")
 
 
+# suma zrodel programu (plik .c + wspolny naglowek); konce linii pomijamy, bo git moze je zamienic
+def suma_zrodel(nazwa):
+    suma = hashlib.sha256()
+    for plik in (FOLDER / f"{nazwa}.c", FOLDER / "protokol.h"):
+        suma.update(plik.read_bytes().replace(b"\r\n", b"\n"))
+    return suma.hexdigest()
+
+
 # programy brokera budujemy sami przy pierwszym uzyciu (i po kazdej zmianie zrodel)
+# obok kazdego programu lezy plik .sha256 z suma zrodel, z ktorych powstal: gotowe programy dolaczone
+# do paczki dzialaja wiec bez gcc (daty plikow po rozpakowaniu albo pobraniu z gita nic nie mowia)
 def zbuduj_programy():
     FOLDER_PROGRAMOW.mkdir(exist_ok=True)
-    naglowek = FOLDER / "protokol.h"
     for nazwa in PROGRAMY:
         zrodlo = FOLDER / f"{nazwa}.c"
         program = FOLDER_PROGRAMOW / f"{nazwa}.exe"
-        if program.exists() and program.stat().st_mtime >= max(zrodlo.stat().st_mtime, naglowek.stat().st_mtime):
+        plik_sumy = FOLDER_PROGRAMOW / f"{nazwa}.sha256"
+        suma = suma_zrodel(nazwa)
+        if program.exists() and plik_sumy.exists() and plik_sumy.read_text(encoding="ascii").strip() == suma:
             continue
         log.info("Kompilacja %s...", program.name)
         # -static: program nie potrzebuje bibliotek MSYS2 w PATH
@@ -121,6 +133,7 @@ def zbuduj_programy():
                                capture_output=True, text=True, errors="replace", creationflags=BEZ_OKNA)
         if wynik.returncode != 0:
             raise BladBrokera(f"Nie udało się zbudować {program.name}: {wynik.stderr[-300:]}")
+        plik_sumy.write_text(suma, encoding="ascii")
 
 
 def program(nazwa):
