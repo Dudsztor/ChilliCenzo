@@ -1317,6 +1317,73 @@ def test_ramki_wstecz():
     assert gotowe[0][2] == []
 
 
+# reporter rozpoznany dopiero przy kolejnym wykryciu: jego ramki znikaja z klatek, ktore jeszcze czekaja
+# (takze te dopisane wstecz), ramki innych osob zostaja, a klatek juz oddanych nie ruszamy
+def test_ramki_wstecz_odkrycie_reportera():
+    from chillicenzo.potoki.wideo.twarze import RamkiWstecz
+
+    wstecz = RamkiWstecz(fps=10, szerokosc=1000, wysokosc=600, sekundy=0.3)  # czekaja 3 klatki
+    obcy = (5, (100, 100, 200, 200))
+    assert wstecz.dodaj(0, "m0", [obcy], (0.0, 0.0)) == []
+    # klatki 1-3: reporter (tor 7) jeszcze nierozpoznany, wiec zamazany; klatka 0 wychodzi z ramka wstecz
+    gotowe = []
+    for nr in (1, 2, 3):
+        gotowe += wstecz.dodaj(nr, "m%d" % nr, [obcy, (7, (500, 100, 600, 200))], (0.0, 0.0))
+    assert [nr for nr, _, _ in gotowe] == [0] and len(gotowe[0][2]) == 2
+    assert wstecz.oddane_tory == {5, 7}
+    # klatka 4: rozpoznany, zdejmujemy mu ramki z trzech czekajacych klatek
+    assert wstecz.odkryj(7) == 3
+    assert wstecz.odkryj(7) == 0
+    gotowe = wstecz.dodaj(4, "m4", [obcy], (0.0, 0.0)) + wstecz.zakoncz()
+    assert [nr for nr, _, _ in gotowe] == [1, 2, 3, 4]
+    assert all(ramki == [(100, 100, 200, 200)] for _, _, ramki in gotowe)
+
+    # reporter rozpoznany, zanim wyszla jakakolwiek klatka z jego ramka: nie liczy sie do rozmazanych twarzy
+    wstecz = RamkiWstecz(fps=10, szerokosc=1000, wysokosc=600, sekundy=0.3)
+    wstecz.dodaj(0, "m0", [], (0.0, 0.0))
+    wstecz.dodaj(1, "m1", [(7, (500, 100, 600, 200))], (0.0, 0.0))
+    assert wstecz.odkryj(7) == 2  # klatka 1 i ramka dopisana wstecz w klatce 0
+    assert all(ramki == [] for _, _, ramki in wstecz.zakoncz())
+    assert wstecz.oddane_tory == set()
+
+
+# proces twarzy w brokerze: twarz zamazana w dwoch klatkach, w trzeciej rozpoznana jako reporter
+# -> wszystkie trzy klatki wychodza bez ramek
+def test_pracownik_odkrywa_reportera_wstecz():
+    import types
+    from chillicenzo.potoki.broker import pracownik, wspolne
+
+    class Silnik:
+        def __init__(self):
+            self.nr = 0
+
+        def process_frame(self, klatka, wektor, **opcje):
+            self.nr += 1
+            rozpoznany = self.nr >= 3
+            return [{"track_id": 7, "bbox": [100, 80, 160, 140], "censor": not rozpoznany, "is_target": rozpoznany},
+                    {"track_id": 8, "bbox": [10, 10, 40, 40], "censor": True, "is_target": False}]
+
+        def reset_stream(self, strumien):
+            pass
+
+    class Polaczenie:
+        def klatka_yuv(self, miejsce):
+            return np.zeros((240 * 3 // 2, 320), np.uint8)
+
+    proces = pracownik.Twarze(types.SimpleNamespace(fps=10.0, atrapy="tak", gpu_id=None, zdjecie=None), 320, 240)
+    proces.silnik = Silnik()
+    wyniki = []
+    for nr in range(3):
+        wyniki += proces.przetworz(Polaczenie(), nr, nr)
+    reszta, rozmazane = proces.dokoncz()
+    wyniki += reszta
+    assert [w.nr for w in wyniki] == [0, 1, 2]
+    for wynik in wyniki:
+        assert wynik.rodzaj == wspolne.WIAD_WYNIK and wynik.ile_ramek == 1
+        assert (wynik.ramki[0].x, wynik.ramki[0].y) == (10, 10)  # zostala tylko obca osoba
+    assert rozmazane == 1 and proces.odkryte_klatki == 2
+
+
 # krotka przerwa miedzy dwoma wyciszeniami tez jest wyciszana (seria danych osobowych)
 def test_polacz_serie():
     a = {"entity_type": "ADDRESS", "start_sec": 60.0, "end_sec": 64.4, "slowa": 3}

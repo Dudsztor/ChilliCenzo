@@ -44,12 +44,19 @@ class ZakladkaReporterzy(QWidget):
         self.napis_plikow = QLabel("brak")
         self.napis_plikow.setWordWrap(True)
         self.napis_plikow.setAccessibleName("Wybrane zdjęcia")
-        przycisk_pliki = QPushButton("Wy&bierz zdjęcia…")
-        przycisk_pliki.setAccessibleName(f"Wybierz od 1 do {MAKS_ZDJEC_REPORTERA} zdjęć reportera")
-        przycisk_pliki.clicked.connect(self.wybierz_pliki)
+        # kazde wybranie dopisuje zdjecia do nowego reportera, wiec moga lezec w roznych folderach
+        self.przycisk_pliki = QPushButton("Wy&bierz zdjęcia…")
+        self.przycisk_pliki.setAccessibleName(
+            f"Dodaj zdjęcia nowego reportera, razem od 1 do {MAKS_ZDJEC_REPORTERA}")
+        self.przycisk_pliki.clicked.connect(self.wybierz_pliki)
+        self.przycisk_usun_zdjecia = QPushButton("Usuń &zdjęcia")
+        self.przycisk_usun_zdjecia.setAccessibleName("Usuń wszystkie wybrane zdjęcia nowego reportera")
+        self.przycisk_usun_zdjecia.clicked.connect(self.usun_zdjecia)
+        self.przycisk_usun_zdjecia.setEnabled(False)
         wiersz_plikow = QHBoxLayout()
         wiersz_plikow.addWidget(self.napis_plikow, 1)
-        wiersz_plikow.addWidget(przycisk_pliki)
+        wiersz_plikow.addWidget(self.przycisk_pliki)
+        wiersz_plikow.addWidget(self.przycisk_usun_zdjecia)
         przycisk_dodaj = QPushButton("&Dodaj reportera")
         przycisk_dodaj.clicked.connect(self.dodaj)
 
@@ -84,11 +91,47 @@ class ZakladkaReporterzy(QWidget):
 
     def wybierz_pliki(self):
         sciezki, _ = QFileDialog.getOpenFileNames(self, "Wybierz zdjęcia reportera", "", FILTR_PLIKOW)
-        if not sciezki:
-            return
-        self.pliki = sciezki
-        self.napis_plikow.setText(", ".join(Path(sciezka).name for sciezka in sciezki))
-        oglos(self.napis_plikow, f"Wybrano zdjęć: {len(sciezki)}.")
+        if sciezki:
+            self.dodaj_zdjecia(sciezki)
+
+    # dopisanie zdjec do nowego reportera: kazde sprawdzamy od razu (czy to zdjecie i czy jest na nim twarz),
+    # zle pomijamy i mowimy dlaczego, dobre zostaja
+    def dodaj_zdjecia(self, sciezki):
+        odrzucone = []
+        dodane = 0
+        for sciezka in sciezki:
+            if any(Path(sciezka) == Path(wybrana) for wybrana in self.pliki):
+                continue  # to zdjecie juz jest wybrane
+            if len(self.pliki) >= MAKS_ZDJEC_REPORTERA:
+                odrzucone.append(f"Reporter może mieć najwyżej {MAKS_ZDJEC_REPORTERA} zdjęć, "
+                                 "reszta nie została dodana.")
+                break
+            try:
+                reporterzy.sprawdz_zdjecie(sciezka)
+            except BladMagazynu as blad:
+                odrzucone.append(str(blad))
+                continue
+            self.pliki.append(sciezka)
+            dodane += 1
+        self.pokaz_zdjecia()
+        if odrzucone:
+            QMessageBox.warning(self, "Nie wszystkie zdjęcia zostały dodane", "\n".join(odrzucone))
+        oglos(self.napis_plikow, f"Dodano zdjęć: {dodane}, razem wybrane: {len(self.pliki)}."
+              + (f" Odrzucone: {len(odrzucone)}." if odrzucone else ""), pilne=bool(odrzucone))
+
+    def usun_zdjecia(self):
+        self.pliki = []
+        self.pokaz_zdjecia()
+        oglos(self.napis_plikow, "Usunięto wybrane zdjęcia.")
+        self.przycisk_pliki.setFocus()  # przycisk "Usuń zdjęcia" wlasnie sie wylaczyl
+
+    def pokaz_zdjecia(self):
+        if self.pliki:
+            self.napis_plikow.setText(f"{len(self.pliki)} z {MAKS_ZDJEC_REPORTERA}: "
+                                      + ", ".join(Path(sciezka).name for sciezka in self.pliki))
+        else:
+            self.napis_plikow.setText("brak")
+        self.przycisk_usun_zdjecia.setEnabled(bool(self.pliki))
 
     def dodaj(self):
         try:
@@ -102,7 +145,7 @@ class ZakladkaReporterzy(QWidget):
         # czyscimy formularz
         self.pole_nazwa.clear()
         self.pliki = []
-        self.napis_plikow.setText("brak")
+        self.pokaz_zdjecia()
         self.odswiez()
 
     def usun(self):
