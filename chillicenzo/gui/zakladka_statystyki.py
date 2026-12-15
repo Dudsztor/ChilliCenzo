@@ -5,6 +5,7 @@ from PySide6.QtWidgets import (
 )
 
 from chillicenzo.dane import magazyn
+from chillicenzo.gui.dostepnosc import ustaw_tabele
 from chillicenzo.uslugi import zadania
 
 # naglowki tabeli z przetworzonymi filmami
@@ -73,9 +74,12 @@ class ZakladkaStatystyki(QWidget):
         self.tabela = QTableWidget(0, len(KOLUMNY))
         self.tabela.setHorizontalHeaderLabels(KOLUMNY)
         self.tabela.setAccessibleName("Statystyki przetworzonych filmów")
-        self.tabela.setEditTriggers(QTableWidget.NoEditTriggers)
+        ustaw_tabele(self.tabela)  # Tab wychodzi z tabeli, strzalki chodza po wierszach
         self.tabela.horizontalHeader().setStretchLastSection(True)
-        uklad.addWidget(QLabel("Przetworzone filmy:"))
+        napis_tabeli = QLabel("&Przetworzone filmy:")
+        napis_tabeli.setBuddy(self.tabela)
+        uklad.addWidget(napis_tabeli)
+        self.pierwsze_pole = self.tabela
         uklad.addWidget(self.tabela, 1)
 
         self.odswiez()

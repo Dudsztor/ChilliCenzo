@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
 )
 
 from chillicenzo.dane import magazyn
+from chillicenzo.gui.dostepnosc import oglos, potwierdz
 
 # jednostki do wyboru: nazwa i ile to sekund
 JEDNOSTKI = [("sekundy", 1), ("minuty", 60), ("godziny", 3600), ("dni", 24 * 3600)]
@@ -60,10 +61,13 @@ class ZakladkaUstawienia(QWidget):
         przycisk_zapisz.clicked.connect(self.zapisz)
 
         formularz = QFormLayout()
-        formularz.addRow("&Przechowuj oryginały przez:", wiersz)
+        etykieta = QLabel("&Przechowuj oryginały przez:")
+        etykieta.setBuddy(self.pole_liczba)  # Alt+P przenosi do liczby (wiersz to uklad, nie pole)
+        formularz.addRow(etykieta, wiersz)
         formularz.addRow("Obecnie:", self.napis_obecna)
         formularz.addRow(QLabel("Dozwolone od 5 sekund do 7 dni. Po tym czasie oryginał filmu i dźwięk MP3 "
-                                "są usuwane z archiwum,\na ocenzurowany wynik zostaje. Czas liczymy od wgrania filmu."))
+                                "są usuwane z archiwum,\na ocenzurowany wynik zostaje. Czas liczymy od wgrania filmu. "
+                                "Usunięcie następuje w ciągu kilku sekund po upływie tego czasu."))
         formularz.addRow(przycisk_zapisz)
         grupa = QGroupBox("Retencja danych w archiwum")
         grupa.setLayout(formularz)
@@ -73,6 +77,7 @@ class ZakladkaUstawienia(QWidget):
         uklad.addWidget(QLabel("Filmy, dźwięk, zdjęcia reporterów i listy są zaszyfrowane (AES-256)."))
         uklad.addStretch()
 
+        self.pierwsze_pole = self.pole_liczba
         self.odswiez()
 
     # wczytanie obecnego ustawienia
@@ -95,12 +100,9 @@ class ZakladkaUstawienia(QWidget):
 
         # przy krotkim czasie ostrzegamy, bo oryginaly znikna prawie od razu
         if sekundy < 3600:
-            odpowiedz = QMessageBox.question(
-                self, "Krótki czas przechowywania",
-                f"Oryginały starsze niż {opis_czasu(sekundy)} zostaną usunięte. "
-                "Filmów bez oryginału nie da się przetworzyć jeszcze raz. Zapisać?",
-            )
-            if odpowiedz != QMessageBox.Yes:
+            if not potwierdz(self, "Krótki czas przechowywania",
+                             f"Oryginały starsze niż {opis_czasu(sekundy)} zostaną usunięte. "
+                             "Filmów bez oryginału nie da się przetworzyć jeszcze raz. Zapisać?"):
                 return
 
         try:
@@ -110,5 +112,6 @@ class ZakladkaUstawienia(QWidget):
             QMessageBox.warning(self, "Nie można zapisać ustawienia", str(blad))
             return
         self.odswiez()
+        oglos(self.napis_obecna, f"Zapisano: oryginały przechowywane przez {opis_czasu(sekundy)}.")
         if usuniete:
             QMessageBox.information(self, "Retencja", f"Usunięto oryginały: {usuniete}.")

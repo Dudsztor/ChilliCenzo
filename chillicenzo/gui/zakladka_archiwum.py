@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
 )
 
 from chillicenzo.dane import magazyn
+from chillicenzo.gui.dostepnosc import oglos, ustaw_tabele
 from chillicenzo.kontrakty import STATUS_OCZEKUJE
 
 # naglowki kolumn w tabeli
@@ -23,15 +24,16 @@ class ZakladkaArchiwum(QWidget):
         self.tabela = QTableWidget(0, len(KOLUMNY))
         self.tabela.setHorizontalHeaderLabels(KOLUMNY)
         self.tabela.setAccessibleName("Spis oryginalnych filmów")
-        self.tabela.setSelectionBehavior(QTableWidget.SelectRows)
-        self.tabela.setSelectionMode(QTableWidget.SingleSelection)
-        self.tabela.setEditTriggers(QTableWidget.NoEditTriggers)
+        # Tab wychodzi z tabeli; Enter = odtworz wybrany oryginal (konto "archiwum")
+        ustaw_tabele(self.tabela, enter=self.odtworz if moze_odtwarzac else None)
         self.tabela.horizontalHeader().setStretchLastSection(True)
 
         self.napis_pusto = QLabel("Brak filmów w archiwum.")
 
         lewa = QVBoxLayout()
-        lewa.addWidget(QLabel("Oryginalne filmy (przed cenzurą) zapisane w magazynie:"))
+        napis_tabeli = QLabel("Oryginalne filmy (przed cenzurą) zapisane w &magazynie:")
+        napis_tabeli.setBuddy(self.tabela)
+        lewa.addWidget(napis_tabeli)
         lewa.addWidget(self.tabela)
         lewa.addWidget(self.napis_pusto)
 
@@ -44,9 +46,12 @@ class ZakladkaArchiwum(QWidget):
             self.odtwarzacz = Odtwarzacz("Podgląd oryginalnego filmu")
             self.tabela.itemSelectionChanged.connect(self.wybierz_film)
             uklad.addWidget(self.odtwarzacz, 1)
+            self.tabela.setAccessibleDescription("Enter: odtwórz wybrany oryginał")
         else:
             lewa.addWidget(QLabel("Oryginały może odtwarzać tylko konto „archiwum”."))
 
+        self.pierwsze_pole = self.tabela
+        self.usuniete = set()  # pliki, ktorych oryginal juz usunela retencja (do ogloszenia nowych)
         self.odswiez()
 
     # wczytanie listy na nowo (np. po przejsciu na zakladke)
@@ -83,6 +88,20 @@ class ZakladkaArchiwum(QWidget):
         self.napis_pusto.setVisible(not self.filmy)
         if self.odtwarzacz is not None:
             self.odtwarzacz.pokaz(None)
+
+        # retencja usunela oryginal od ostatniego odswiezenia: mowimy o tym (np. komus, kto wlasnie oglada)
+        usuniete = {f["plik"] for f in self.filmy if f.get("oryginal_usuniety")}
+        nowe = [f["nazwa"] for f in self.filmy if f["plik"] in usuniete - self.usuniete]
+        if nowe and self.isVisible():
+            oglos(self.tabela, "Oryginał usunięty po czasie przechowywania: " + ", ".join(nowe) + ".")
+        self.usuniete = usuniete
+
+    # Enter na tabeli: fokus do odtwarzacza i start, jak film jest juz gotowy
+    def odtworz(self):
+        if self.odtwarzacz is None or not self.tabela.selectionModel().selectedRows():
+            return
+        self.wybierz_film()
+        self.odtwarzacz.odtworz_z_listy()
 
     # wybrany wiersz w tabeli -> oryginal do odtwarzacza
     def wybierz_film(self):
