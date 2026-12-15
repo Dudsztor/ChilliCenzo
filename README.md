@@ -32,7 +32,7 @@ Przy pierwszym uruchomieniu skrypt sam utworzy `.venv`, w razie potrzeby doinsta
 ```bash
 py -3.11 -m venv .venv
 .venv\Scripts\activate
-pip install -r requirements-dev.txt
+pip install -r requirements.txt
 ```
 
 Modele do przetwarzania (twarze, tekst, mowa):
@@ -79,34 +79,38 @@ mieć filtr `rubberband` (jest w pełnych buildach, np. gyan.dev).
 python app.py
 ```
 
-## Testy
+## Jak to działa
 
-```bash
-python -m pytest
+Film nie jest liczony w procesie aplikacji, tylko w kilku osobnych procesach, które pracują naraz
+(szczegóły w komentarzu na początku `chillicenzo/potoki/broker/uruchom.py`):
+
+```
+producent.exe   film albo kamera -> strumień RTSP -> klatki i dźwięk w pamięci wspólnej
+broker.exe      rozsyła każdą klatkę naraz do twarzy i tekstu, dźwięk do mowy; pilnuje kolejności
+pracownik.py    modele: twarze, tekst, mowa (każdy w osobnym procesie), oddają tylko ramki do zamazania
+cenzor.exe x2   pikselizuje ramki w klatce
+wyjscie.exe     gotowe klatki po kolei -> ffmpeg -> plik wyniku albo strumień na żywo
 ```
 
-Testy, które potrzebują FFmpeg, są pomijane, jeśli nie ma go w PATH.
+Filmy, zdjęcia reporterów i konta leżą w folderze `magazyn/` zaszyfrowane (AES-256-GCM).
 
 ## Struktura
 
 ```
 app.py              # start aplikacji
 chillicenzo/
-  kontrakty.py      # wspólne typy danych i interfejsy modułów
-  atrapy.py         # atrapy zgodne z kontraktami, do pracy równoległej
-  gui/              # okna PySide6
-  uslugi/           # logowanie, role, menedżer zadań, statystyki
-  dane/             # baza, szyfrowany magazyn, retencja
+  kontrakty.py      # wspólne definicje: role, statusy, limity, ustawienia zadania
+  logi.py           # logi do pliku (bez haseł w adresach)
+  gui/              # okna PySide6 (logowanie, zakładki, odtwarzacz)
+  uslugi/           # logowanie z 2FA, menedżer zadań
+  dane/             # szyfrowany magazyn, retencja, konta, reporterzy
   potoki/
-    ffmpeg.py       # odczyt, dekodowanie, kodowanie
-    wideo/          # twarze i śledzenie, tekst i tablice
-    audio/          # transkrypcja, dane osobowe, głos
-  pomiary/          # skrypty skuteczności
-testy/
+    ffmpeg.py       # informacje o filmie i opcje kodera
+    serwer_rtsp.py  # lokalny serwer RTSP (MediaMTX) dla trybu na żywo
+    broker/         # procesy potoku: źródła C, gotowe exe (bin/), pracownik.py, uruchom.py
+    wideo/          # modele twarzy i tekstu
+    audio/          # transkrypcja mowy i dane osobowe
+skrypty/            # budowanie exe, pobieranie narzędzi
 ```
 
-## Zasady pracy
-
-- Gałąź na zadanie, PR do `main`, przegląd robi inna osoba niż autor.
-- Zmiana w `kontrakty.py` wymaga zgody obu pozostałych osób.
-- Żadne nagrania, zdjęcia ani próbki głosu nie trafiają do repozytorium.
+Żadne nagrania, zdjęcia ani próbki głosu nie trafiają do repozytorium.

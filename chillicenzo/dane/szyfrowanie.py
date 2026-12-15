@@ -1,4 +1,5 @@
-# szyfrowanie plikow w magazynie: AES-256-GCM (WF-15, WN-06)
+# szyfrowanie plikow w magazynie: AES-256-GCM (nagrania przed cenzura maja dane osobowe,
+# wiec na dysku nie moga lezec jawnie; GCM dodatkowo wykrywa, ze ktos zmienil zaszyfrowany plik)
 # plik dzielimy na kawalki po 1 MB, kazdy kawalek ma swoj losowy nonce i znacznik (tag),
 # wiec duzego filmu nie trzeba trzymac w pamieci, a kazda zmiana w pliku wychodzi przy odszyfrowaniu
 #

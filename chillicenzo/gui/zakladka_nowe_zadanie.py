@@ -1,5 +1,5 @@
 # zakladka "Nowe zadanie": wybor filmu i opcji, a potem przetwarzanie w osobnym watku
-# wyglad wg szkicu z DIW (rys. 5)
+# (osobny watek, zeby okno nie zamarzalo na czas liczenia filmu i moglo pokazywac postep)
 
 from pathlib import Path
 
@@ -14,7 +14,7 @@ from chillicenzo.gui.dostepnosc import oglos
 from chillicenzo.kontrakty import STATUS_OCZEKUJE, STATUS_ODRZUCONY, UstawieniaZadania
 from chillicenzo.uslugi import zadania
 
-# rozdzielczosci do wyboru (DIW: od 720p do 4K), None = jak w oryginale
+# rozdzielczosci do wyboru (od 720p do 4K, te same granice sprawdza UstawieniaZadania.bledy), None = jak w oryginale
 ROZDZIELCZOSCI = [
     ("Jak w oryginale", None),
     ("1280×720", (1280, 720)),

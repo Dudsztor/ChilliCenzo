@@ -72,7 +72,7 @@ class WatekPodgladu(QThread):
             self.zamiana.emit(self.nr)
             podglad = magazyn.folder_tymczasowy(self.folder) / (uuid.uuid4().hex + "_podglad.mp4")
             podglad.parent.mkdir(parents=True, exist_ok=True)
-            polecenie = polecenie_podgladu(adres, None, info["szerokosc"], info["wysokosc"])
+            polecenie = polecenie_podgladu(adres, info["szerokosc"], info["wysokosc"])
             # bledy ffmpeg do pliku w pamieci systemu (rura moglaby sie zapchac, bo czytamy tylko wyjscie)
             with tempfile.TemporaryFile() as bledy:
                 self.proces = subprocess.Popen(polecenie, stdout=subprocess.PIPE, stderr=bledy)

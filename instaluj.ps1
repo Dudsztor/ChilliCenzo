@@ -137,7 +137,7 @@ try {
     Uruchom-Krok "Aktualizacja pip" { & $py -m pip install --upgrade pip }
 
     Write-Host "[3/6] Instalacja zaleznosci aplikacji i modeli AI..."
-    Uruchom-Krok "Instalacja requirements-dev.txt" { & $py -m pip install -r requirements-dev.txt }
+    Uruchom-Krok "Instalacja requirements.txt" { & $py -m pip install -r requirements.txt }
     Uruchom-Krok "Instalacja paczek AI" { & $py -m pip install opencv-python insightface faster-whisper spacy }
     Uruchom-Krok "Instalacja rapidocr_onnxruntime" { & $py -m pip install --no-deps rapidocr_onnxruntime pyclipper shapely PyYAML six }
     Uruchom-Krok "Pobieranie modelu spaCy pl_core_news_lg" { & $py -m spacy download pl_core_news_lg }

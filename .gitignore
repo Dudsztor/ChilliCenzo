@@ -1,7 +1,6 @@
 # Python
 __pycache__/
 *.py[cod]
-.pytest_cache/
 .venv/
 venv/
 
@@ -11,7 +10,7 @@ logi/
 *.db
 *.sqlite3
 
-# zbior testowy (duze pliki, nagrania z wizerunkiem osob)
+# lokalne nagrania do sprawdzania jakosci (duze pliki z wizerunkiem osob) - nigdy do repozytorium
 chillicenzo/pomiary/dane/
 
 # modele ML
@@ -27,9 +26,6 @@ dist/
 # edytory
 .idea/
 .vscode/
-
-# materialy dla zespolu generowane poza repozytorium
-podzial_prac.pdf
 
 # przenosny Python pobierany przez instaluj.ps1, gdy w systemie nie ma zadnego
 narzedzia/python/

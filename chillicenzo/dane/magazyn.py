@@ -2,7 +2,8 @@
 # filmy, dzwiek i lista filmow sa zaszyfrowane AES-256 (szyfrowanie.py), nic nie lezy na dysku jawnie
 # jawne kopie robimy tylko na czas przetwarzania albo ogladania, w folderze "tymczasowe",
 # i usuwamy je zaraz potem (a na starcie programu czyscimy caly folder)
-# UWAGA: lista jest na razie w pliku json, w Etapie 1 zamieniamy ja na baze SQLite
+# lista filmow to jeden zaszyfrowany plik json: wpisow jest malo, wiec caly plik czytamy i zapisujemy
+# naraz, a zmiany z roznych watkow (okno, przetwarzanie, retencja) pilnuje jedna blokada
 
 import contextlib
 import json
@@ -21,7 +22,7 @@ from chillicenzo.kontrakty import (
 )
 from chillicenzo.potoki.ffmpeg import BladFilmu, ma_dzwiek, odczytaj_film
 
-# wymagania z DIW
+# jakie filmy przyjmujemy: tylko te formaty i kodeki obsluguje caly potok (dekodowanie, podglad, wynik)
 DOZWOLONE_ROZSZERZENIA = [".mp4", ".mov"]
 DOZWOLONE_KODEKI = {"h264": "H.264", "hevc": "H.265"}  # nazwa z ffprobe -> ladna nazwa
 MAKS_DLUGOSC_SEKUNDY = MAKS_DLUGOSC_FILMU_S  # 30 minut (stala w kontrakty.py)
@@ -368,7 +369,8 @@ def usun_strumien(id_strumienia, folder=FOLDER_MAGAZYNU):
 
 # ---------- jawna tresc plikow na czas przetwarzania i ogladania ----------
 
-# folder na jawne pliki tymczasowe: dla magazynu programu folder uzytkownika, dla innego (testy) podfolder
+# folder na jawne pliki tymczasowe: dla magazynu programu folder uzytkownika (poza folderem programu),
+# dla magazynu w innym miejscu jego podfolder "tymczasowe"
 def folder_tymczasowy(folder=FOLDER_MAGAZYNU):
     folder = Path(folder)
     if folder != FOLDER_MAGAZYNU:
@@ -397,27 +399,9 @@ def wystaw(nazwa_pliku, folder=FOLDER_MAGAZYNU):
     return serwer_plikow.wystaw(zrodlo)
 
 
+# koniec uzycia adresu z wystaw: od tej chwili jawna tresc pliku nie jest juz dostepna
 def cofnij(adres):
     serwer_plikow.cofnij(adres)
-
-
-# odszyfrowanie pliku z magazynu do folderu tymczasowego, zwraca sciezke kopii
-# (program sam tego nie uzywa, film czyta przez wystaw; zostaje do sprawdzania wynikow w testach)
-# kopie trzeba potem usunac (usun_kopie)
-def odszyfruj_kopie(nazwa_pliku, folder=FOLDER_MAGAZYNU):
-    folder = Path(folder)
-    zrodlo = folder / nazwa_pliku
-    if not zrodlo.exists():
-        raise BladMagazynu("Pliku nie ma już w magazynie (mógł zostać usunięty przez retencję).")
-    tymczasowe = folder_tymczasowy(folder)
-    tymczasowe.mkdir(parents=True, exist_ok=True)
-    kopia = tymczasowe / (uuid.uuid4().hex + Path(nazwa_pliku).suffix)
-    try:
-        szyfrowanie.odszyfruj_plik(zrodlo, kopia)
-    except (OSError, szyfrowanie.BladSzyfrowania) as blad:
-        kopia.unlink(missing_ok=True)
-        raise BladMagazynu(f"Nie udało się odszyfrować pliku: {blad}")
-    return kopia
 
 
 # zapisanie odszyfrowanego pliku w miejscu wybranym przez uzytkownika (np. zaakceptowany wynik)
@@ -564,7 +548,8 @@ def usun_stare(folder=FOLDER_MAGAZYNU, teraz=None):
                 continue
             if film.get("oryginal_usuniety"):
                 # osobny MP3 dodany juz po usunieciu oryginalu (ustawienie zadania w trakcie retencji)
-                if film.get("dzwiek") and film["dzwiek"] not in w_uzyciu                         and _usun_plik_retencji(folder / film["dzwiek"]):
+                if (film.get("dzwiek") and film["dzwiek"] not in w_uzyciu
+                        and _usun_plik_retencji(folder / film["dzwiek"])):
                     film["dzwiek"] = ""
                     zmienione = True
                 continue

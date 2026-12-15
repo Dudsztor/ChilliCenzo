@@ -2,7 +2,8 @@
 //
 // klatki leza w pamieci wspolnej (CreateFileMapping), a procesy wysylaja sobie tylko krotkie
 // wiadomosci przez named pipe brokera, np. "klatka 17 jest w miejscu 5"
-// nazwy pamieci i rury maja na koncu id zadania, zeby dwa zadania (albo testy) sobie nie przeszkadzaly
+// (kopiowanie klatki 4K, 12 MB, miedzy procesami przy kazdym etapie byloby wolniejsze niz sama cenzura)
+// nazwy pamieci i rury maja na koncu id zadania, zeby dwa zadania naraz sobie nie przeszkadzaly
 
 #ifndef PROTOKOL_H
 #define PROTOKOL_H
@@ -28,12 +29,14 @@
 #define ROZMIAR_MIEJSCA (NAGLOWEK + ROZMIAR_OBRAZU + ROZMIAR_DZWIEKU)
 #define ROZMIAR_PAMIECI ((size_t)NAGLOWEK + (size_t)LICZBA_MIEJSC * ROZMIAR_MIEJSCA)
 
+// ile ramek do zamazania miesci jedna wiadomosc (wiadomosc ma staly rozmiar, wiec lista ma limit)
 #define MAKS_RAMEK 64
 
-// stan miejsca (pierwsze 4 bajty naglowka miejsca)
-#define MIEJSCE_WOLNE 0
-#define MIEJSCE_ZAPIS 1
-#define MIEJSCE_GOTOWE 2
+// stan miejsca (pierwsze 4 bajty naglowka miejsca), zmieniany operacjami atomowymi (Interlocked...),
+// bo producent zajmuje miejsca, a broker zwalnia je w innym procesie
+#define MIEJSCE_WOLNE 0   // mozna tu wpisac nowa klatke
+#define MIEJSCE_ZAPIS 1   // producent wlasnie wpisuje klatke
+#define MIEJSCE_GOTOWE 2  // klatka jest w srodku i idzie przez potok
 
 // role procesow
 #define ROLA_PRODUCENT 1  // RTSP -> klatki i dzwiek w pamieci
@@ -117,6 +120,7 @@ static inline uint8_t *miejsce(uint8_t *pamiec, uint32_t i) {
     return pamiec + NAGLOWEK + (size_t)i * ROZMIAR_MIEJSCA;
 }
 
+// uklad jednego miejsca: [naglowek 64 B][obraz yuv420p][dzwiek]; trzy funkcje nizej daja wskaznik na kazda czesc
 static inline NaglowekMiejsca *naglowek(uint8_t *pamiec, uint32_t i) {
     return (NaglowekMiejsca *)miejsce(pamiec, i);
 }
@@ -165,6 +169,7 @@ static inline uint8_t *otworz_pamiec(const char *nazwa, HANDLE *uchwyt) {
     return p;
 }
 
+// wyslanie i odebranie jednej wiadomosci (1 = udalo sie, 0 = rura zamknieta, czyli druga strona skonczyla)
 static inline int wyslij(HANDLE rura, const Wiadomosc *w) {
     DWORD zapisane = 0;
     BOOL ok = WriteFile(rura, w, sizeof(Wiadomosc), &zapisane, NULL);

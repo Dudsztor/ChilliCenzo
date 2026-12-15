@@ -6,7 +6,6 @@
 
 import threading
 import time
-from pathlib import Path
 
 from PySide6.QtCore import QThread, QTimer, Signal
 from PySide6.QtGui import QGuiApplication

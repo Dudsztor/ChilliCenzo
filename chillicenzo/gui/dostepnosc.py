@@ -4,7 +4,7 @@
 # - ustaw_tabele / ustaw_liste: Tab wychodzi z tabeli, Enter = akcja glowna, Delete = usuwanie (2.1.1, 2.1.2)
 # - fokus_na_poczatek: po przejsciu na zakladke fokus na pierwszym polu (2.4.3)
 # - WskaznikFokusu: gruba, kontrastowa ramka wokol elementu z fokusem, w kazdym motywie (2.4.7)
-# - skroty_alt: lista skrotow Alt+litera z tekstow przyciskow i etykiet (okno F1 i testy, 2.1.4)
+# - skroty_alt: lista skrotow Alt+litera z tekstow przyciskow i etykiet (do okna pomocy F1, 2.1.4)
 
 import re
 

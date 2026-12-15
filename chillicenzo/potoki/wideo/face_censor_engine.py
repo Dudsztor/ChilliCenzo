@@ -1,6 +1,15 @@
+# silnik twarzy: wykrywanie (RetinaFace), sledzenie miedzy klatkami (FaceTracker)
+# i rozpoznawanie, czy dana twarz to osoba chroniona, czyli reporter (ArcFace)
+# silnik niczego nie zamazuje: dla kazdej klatki oddaje liste twarzy z ramka i flaga "censor",
+# a zamazaniem zajmuje sie cenzor (broker/cenzor.c)
+# po co sledzenie: wykrywanie jest drogie, wiec robimy je co kilka klatek, a pomiedzy nimi tracker
+# przesuwa ramki; dzieki numerowi toru (track_id) wiemy tez, ze to ta sama osoba co klatke wczesniej,
+# wiec reportera nie trzeba rozpoznawac od nowa na kazdej klatce
+# w nazwach "bob" i "target" = osoba chroniona (reporter), ktorej twarzy NIE zamazujemy
+# silnik tworzy i dostraja twarze.py (zrob_silnik): tam model dostaje karte graficzna i blokade
+
 import os
 
-import cv2
 import numpy as np
 from insightface import model_zoo
 from insightface.utils import ensure_available, face_align
@@ -26,7 +35,13 @@ PONOWNE_SPRAWDZENIE_OBCEGO = 1
 
 
 class FaceTracker:
-    """Lekki tracker IoU z predykcją przesunięcia w czystym NumPy."""
+    """
+    Lekki tracker IoU z predykcją przesunięcia w czystym NumPy.
+
+    Tor (track) = jedna śledzona twarz: ramka `box`, prędkość `vel` (o ile ramka przesuwa się na krok),
+    `lost` (ile wykryć z rzędu twarzy nie było) i `hits` (w ilu wykryciach była).
+    Nowe wykrycie dopasowujemy do toru, którego przewidziana ramka najbardziej się z nim pokrywa (IoU).
+    """
     # max_lost_blur = przez tyle wykryc oddajemy tez zgubiona twarz (w przewidzianym miejscu),
     # zeby jedno nieudane wykrycie (profil, ruch, zasloniecie) nie zostawialo twarzy bez rozmycia
     def __init__(self, iou_thresh=0.15, max_lost=30, max_lost_blur=15):
@@ -52,6 +67,8 @@ class FaceTracker:
         for t in self.tracks.values():
             t["box"] = t["box"] + przesuniecie
 
+    # klatka z wykrywaniem: dopasowanie wykrytych twarzy do torow
+    # zwraca liste (numer toru, ramka, punkty twarzy albo None dla twarzy zgubionej)
     def update(self, boxes, kpss):
         predicted = {tid: t["box"] + t["vel"] for tid, t in self.tracks.items()}
         results = []
@@ -105,6 +122,7 @@ class FaceTracker:
     def trzymaj_zgubiona(self, t):
         return t["lost"] <= self.max_lost_blur and t.get("hits", 1) >= MIN_WYKRYC
 
+    # klatka bez wykrywania: przesuwamy ramki o predkosc torow (punktow twarzy nie ma, wiec None)
     def predict_step(self):
         results = []
         for tid, t in self.tracks.items():
@@ -121,13 +139,24 @@ class FaceTracker:
 
 class FaceCensorEngine:
     """
-    Moduł detekcji i selektywnej cenzury twarzy gotowy pod integrację z brokerem.
-    Obsługuje wiele niezależnych strumieni (stream_id) oraz weryfikację tożsamości.
+    Wykrywanie twarzy i decyzja, które zamazać (wszystkie oprócz osoby chronionej).
+    Obsługuje wiele niezależnych strumieni (stream_id): każdy ma własny tracker i pamięć rozpoznań.
+
+    Najważniejsze parametry:
+        gpu_device_id:        numer karty graficznej dla DirectML (wykrywanie).
+        det_thresh:           od jakiej pewności uznajemy wykrycie za twarz; nisko (0.30), bo lepiej
+                              zamazać coś, co twarzą nie jest, niż zostawić twarz odkrytą.
+        detect_interval:      co ile klatek wykrywamy (pomiędzy nimi tracker przesuwa ramki).
+        similarity_threshold: od jakiego podobieństwa do zdjęć uznajemy twarz za osobę chronioną.
+        reverify_interval:    co ile klatek sprawdzamy jeszcze raz już rozpoznaną osobę chronioną.
+        bob_lost_tolerance:   po tylu nieudanych sprawdzeniach z rzędu przestajemy ją odsłaniać.
+        bbox_padding:         o jaką część boku powiększamy ramkę twarzy (włosy, uszy, broda).
+        censor_policy:        "except_bob" = zamazujemy wszystkich oprócz osoby chronionej.
     """
     def __init__(
         self,
         model_pack: str = "buffalo_l",
-        gpu_device_id: int = 1,
+        gpu_device_id: int = 0,
         det_size: tuple[int, int] = (800, 800),
         det_thresh: float = 0.30,
         detect_interval: int = 2,
@@ -150,6 +179,7 @@ class FaceCensorEngine:
             sciezka_modelu(), providers=det_providers, input_size=det_size, det_thresh=det_thresh)
 
         # rozpoznawanie: ArcFace z paczki modeli (pobierana przy pierwszym uzyciu)
+        # tutaj na procesorze; twarze.zrob_silnik zaraz podmienia sesje na karte graficzna
         katalog = ensure_available("models", model_pack)
         self.rec_model = model_zoo.get_model(
             os.path.join(katalog, "w600k_r50.onnx"), providers=["CPUExecutionProvider"])
@@ -222,31 +252,22 @@ class FaceCensorEngine:
                                   int(np.ceil(hi[0] + zapas)), int(np.ceil(hi[1] + zapas)))
         return face_align.norm_crop(obraz, landmark=kps - np.array([x0, y0], dtype=np.float32))
 
-    @staticmethod
-    def apply_pixel_blur(frame: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> None:
-        roi = frame[y1:y2, x1:x2]
-        if roi.size == 0:
-            return
-        h, w = roi.shape[:2]
-        small = cv2.resize(roi, (max(1, w // 12), max(1, h // 12)), interpolation=cv2.INTER_LINEAR)
-        frame[y1:y2, x1:x2] = cv2.resize(small, (w, h), interpolation=cv2.INTER_NEAREST)
-
     def process_frame(
         self,
         frame: np.ndarray,
         target_embedding: np.ndarray,
         stream_id: str = "default",
         fps: float = 30.0,
-        apply_blur: bool = False,
         przesuniecie=None,
         rozmiar=None,
         skala=None,
         wycinek=None,
     ) -> list[dict]:
         """
-        Przetwarza pojedynczą klatkę BGR.
+        Przetwarza pojedynczą klatkę BGR (klatki jednego strumienia trzeba podawać po kolei).
         Zwraca listę wykrytych twarzy ze współrzędnymi (piksele i znormalizowane 0..1)
-        oraz flagą `censor`. Jeśli `apply_blur=True`, modyfikuje `frame` w miejscu.
+        oraz flagą `censor` (True = zamazać). Samej klatki nie zmienia.
+        target_embedding = wektor cech osoby chronionej (same zera = nikogo nie chronimy).
         przesuniecie = (dx, dy) obrazu względem poprzedniej klatki (ruch kamery) albo None.
         frame może być None w klatce bez wykrywania (patrz czy_wykrywanie), wtedy rozmiar = (szer, wys).
         skala = (sx, sy): frame to zmniejszona kopia klatki o rozmiarze `rozmiar` (tylko do wykrywania),
@@ -307,10 +328,14 @@ class FaceCensorEngine:
                         aligned = face_align.norm_crop(frame, landmark=kps)
                     verify_jobs.append((tid, aligned))
                 except Exception:
+                    # nie udalo sie wyciac twarzy (np. punkty poza kadrem): nie przerywamy filmu,
+                    # twarz zostaje nierozpoznana, czyli zamazana (bezpieczniejsza strona)
                     pass
             elif t_state is None:
                 memory[tid] = {"is_bob": False, "score": 0.0, "last_verified": -999, "fail_streak": 1}
 
+        # wszystkie twarze do sprawdzenia porownujemy ze zdjeciami osoby chronionej:
+        # wektory maja dlugosc 1, wiec iloczyn skalarny to podobienstwo cosinusowe (1 = ta sama twarz)
         if verify_jobs:
             crops = [job[1] for job in verify_jobs]
             embs = self.rec_model.get_feat(crops)
@@ -341,6 +366,7 @@ class FaceCensorEngine:
                             t_state["is_bob"] = False
                     t_state["last_verified"] = frame_idx
 
+        # wynik: kazda sledzona twarz z ramka powiekszona o zapas i przycieta do klatki
         results = []
         for tid, box, _ in tracked_faces:
             current = memory[tid]
@@ -349,9 +375,6 @@ class FaceCensorEngine:
                 box = np.asarray(box, dtype=np.float32) + np.array(
                     [-zapas_ruchu, -zapas_ruchu, zapas_ruchu, zapas_ruchu], dtype=np.float32)
             x1, y1, x2, y2 = self._pad_and_clip(box, w, h, self.bbox_padding)
-
-            if apply_blur and should_censor:
-                self.apply_pixel_blur(frame, x1, y1, x2, y2)
 
             results.append({
                 "track_id": int(tid),

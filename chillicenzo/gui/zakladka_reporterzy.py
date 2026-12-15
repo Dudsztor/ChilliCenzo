@@ -1,4 +1,5 @@
-# zakladka "Reporterzy": lista osob z mikrofonem, ktorych nie rozmazujemy (WF-06)
+# zakladka "Reporterzy": lista osob z mikrofonem, ktorych nie rozmazujemy
+# (reporter wystepuje w materiale swiadomie; pozostale osoby w kadrze sa zamazywane)
 
 from pathlib import Path
 

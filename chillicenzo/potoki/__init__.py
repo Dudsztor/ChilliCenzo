@@ -1,1 +1,1 @@
-# potoki przetwarzania: ffmpeg, wideo, audio, transmisja
+# przetwarzanie: opcje ffmpeg, modele wideo i audio, broker (procesy potoku) i lokalny serwer RTSP

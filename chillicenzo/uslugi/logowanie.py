@@ -1,4 +1,6 @@
-# prawdziwe logowanie z 2FA (WF-01, WN-07): haslo (scrypt) + kod z aplikacji (TOTP) albo kod zapasowy
+# logowanie w dwoch krokach (2FA): haslo (scrypt) + kod z aplikacji w telefonie (TOTP) albo kod zapasowy
+# samo haslo nie wystarcza, bo program trzyma nagrania z danymi osobowymi: wykradzione haslo
+# bez telefonu wlasciciela konta nic nie daje
 # do tego zarzadzanie kontami (zakladka "Uzytkownicy", tylko admin) i "Moje konto" (kazdy dla siebie)
 #
 # zasady:
@@ -15,8 +17,7 @@ import uuid
 from chillicenzo.dane import uzytkownicy
 from chillicenzo.dane.magazyn import FOLDER_MAGAZYNU
 from chillicenzo.kontrakty import (
-    ROLA_ADMIN, ROLA_ARCHIWUM, BladLogowania, BrakUprawnien, Uwierzytelnianie as Interfejs, Uzytkownik,
-    WymaganaKonfiguracja,
+    ROLA_ADMIN, ROLA_ARCHIWUM, BladLogowania, BrakUprawnien, Uzytkownik, WymaganaKonfiguracja,
 )
 from chillicenzo.uslugi import totp
 
@@ -104,8 +105,9 @@ def _aktywni_admini(konta):
     return [k for k in konta if k["rola"] == ROLA_ADMIN and k.get("aktywne", True)]
 
 
-class Uwierzytelnianie(Interfejs):
-    # zegar podmieniamy w testach (kody TOTP, bilety)
+class Uwierzytelnianie:
+    # folder = gdzie lezy plik z kontami; zegar = skad bierzemy czas (kody TOTP i bilety zaleza od czasu,
+    # wiec zegar jest parametrem, a nie time.time() wpisanym na sztywno w kilku miejscach)
     def __init__(self, folder=FOLDER_MAGAZYNU, zegar=time.time):
         self.folder = folder
         self.zegar = zegar

@@ -1,5 +1,8 @@
-# menedzer zadan: tworzenie zadania i przeprowadzenie go przez statusy
-# OCZEKUJE -> PRZETWARZANIE -> DO_AKCEPTACJI (diagram sekwencji w DIW, kroki 2-18)
+# menedzer zadan: lacznik miedzy oknami programu a magazynem i potokiem
+# przeprowadza film przez statusy OCZEKUJE -> PRZETWARZANIE -> DO_AKCEPTACJI -> ZAAKCEPTOWANY / ODRZUCONY
+# i prowadzi strumien na zywo (NA_ZYWO -> ZAKONCZONY)
+# okna nie wolaja potoku ani magazynu wprost przy zmianie statusu, zeby zasady (kto moze, w jakim stanie,
+# co sprzatnac po bledzie) byly w jednym miejscu
 
 import contextlib
 import logging
@@ -22,17 +25,9 @@ from chillicenzo.potoki.broker.uruchom import Zatrzymano, przetworz_film
 
 log = logging.getLogger(__name__)
 
-# nowe zadanie: sprawdza i wgrywa film, zapisuje ustawienia (krok 2-7)
-# sciezka_mp3 = osobny dzwiek (obraz z filmu, dzwiek z MP3), None = dzwiek z filmu
-def utworz_zadanie(sciezka, ustawienia, folder=magazyn.FOLDER_MAGAZYNU, sciezka_mp3=None):
-    # MP3 sprawdzamy przed wgraniem filmu, zeby przy zlym pliku nie zostal sam film
-    if sciezka_mp3:
-        magazyn.sprawdz_dzwiek(sciezka_mp3)
-    film = magazyn.wgraj_film(sciezka, folder)
-    return ustaw_zadanie(film, ustawienia, folder, sciezka_mp3)
-
 
 # zadanie z filmu, ktory juz jest w magazynie: zapisujemy nowe ustawienia i osobny dzwiek
+# sciezka_mp3 = osobny dzwiek (obraz z filmu, dzwiek z MP3), None = dzwiek z filmu
 def ustaw_zadanie(film, ustawienia, folder=magazyn.FOLDER_MAGAZYNU, sciezka_mp3=None):
     # slownik z okna mogl sie zestarzec (retencja w miedzyczasie), wiec sprawdzamy aktualny wpis
     if film.get("oryginal_usuniety") or magazyn.wez_film(film["plik"], folder).get("oryginal_usuniety"):
@@ -49,7 +44,7 @@ def zdjecia_reportera(ustawienia):
     return list(ustawienia.zdjecia_reportera)
 
 
-# przetworzenie zadania (krok 8-17) przez brokera (patrz potoki/broker/uruchom.py), postep = funkcja z procentem
+# przetworzenie zadania przez brokera (patrz potoki/broker/uruchom.py), postep = funkcja z procentem
 def przetworz_zadanie(film, ustawienia, postep=None, folder=magazyn.FOLDER_MAGAZYNU):
     folder = Path(folder)
     plik = film["plik"]
@@ -169,7 +164,7 @@ def statystyki(filmy):
     return wynik
 
 
-# decyzja zatwierdzajacego (krok 20 i 24): zaakceptowany = mozna pobrac, odrzucony = mozna przetworzyc jeszcze raz
+# decyzja po obejrzeniu wyniku: zaakceptowany = mozna pobrac, odrzucony = mozna przetworzyc jeszcze raz
 def zdecyduj(film, zaakceptowany, kto, folder=magazyn.FOLDER_MAGAZYNU):
     if film.get("status") != STATUS_DO_AKCEPTACJI:
         raise magazyn.BladMagazynu("Ten film nie czeka na akceptację.")

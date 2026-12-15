@@ -2,19 +2,22 @@
 audio_censor_engine.py
 Główny silnik cenzury PII w dźwięku — odpowiednik FaceCensorEngine dla audio.
 
-Architektura:
-    broker (FFmpeg) → process_chunk(pcm, ...) → lista przedziałów PII
-                                               → opcjonalnie mute_pcm()
+Co tu jest, a czego nie ma:
+    - silnik trzyma model Whisper (transkrypcja ze znacznikami czasu słów) i detektor PII (spaCy + wzorce),
+    - NIE decyduje sam, co wyciszyć: robi to glos.wykryj_w_kawalku(), które dokłada nasze reguły
+      (reguly.py), marginesy i łączenie przedziałów,
+    - samo wyciszenie próbek robi pracownik mowy (broker/pracownik.py) przez mute_pcm().
 
-Kontrakt z brokerem:
-    - Wejście:  chunk PCM (numpy float32, mono, 16 kHz)
-    - Wyjście:  lista dict {entity_type, text, start_sec, end_sec, censor}
-    - Pomocnik: mute_pcm() nakłada ciszę lub beep na bufor PCM
+Jak to się składa w całość:
+    pracownik mowy → glos.wykryj_w_kawalku(silnik, pcm) → _transcribe_pcm() → słowa z czasami
+                                                        → _pii.detect(słowa) → przedziały PII
+    pracownik mowy → mute_pcm(pcm, przedziały)          → dźwięk z tonem zamiast danych osobowych
 
 Stan strumienia (stream_id):
-    - Izolowany per stream_id (jak FaceCensorEngine)
-    - Zakładka (overlap) między chunkami kompensuje encje na granicach
-    - reset_stream() zwalnia zasoby po zakończeniu pliku/RTSP
+    - film jest krojony na kawałki, a dane osobowe mogą wypaść na granicy dwóch kawałków,
+      więc końcówkę poprzedniego kawałka (zakładkę) pamiętamy i doklejamy do następnego,
+    - stan jest osobny dla każdego stream_id, żeby dwa strumienie nie mieszały sobie zakładek,
+    - reset_stream() zwalnia go po zakończeniu pliku albo strumienia RTSP.
 """
 from __future__ import annotations
 
@@ -25,7 +28,7 @@ from typing import Literal
 
 import numpy as np
 
-from chillicenzo.potoki.audio.pii_detector import PIIDetector, PIISpan, WordToken
+from chillicenzo.potoki.audio.pii_detector import PIIDetector, WordToken
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +43,13 @@ BEEP_AMPLITUDE = 0.4          # amplituda beepa (0.0–1.0)
 # ── Stan strumienia ────────────────────────────────────────────────────────────
 
 class _StreamState:
-    """Utrzymuje stan bufora zakładki per stream_id."""
+    """
+    Stan jednego strumienia: zakładka, czyli końcówka poprzedniego kawałka dźwięku.
+
+    overlap_pcm:          próbki zakładki (doklejane na początek następnego kawałka),
+    overlap_start_sec:    w której sekundzie strumienia zakładka się zaczyna,
+    processed_up_to_sec:  do której sekundy mowa jest już rozpoznana (informacyjnie).
+    """
 
     __slots__ = ("overlap_pcm", "overlap_start_sec", "processed_up_to_sec")
 
@@ -83,11 +92,14 @@ class AudioCensorEngine:
         language:      Kod języka dla Whisper: 'pl', 'en' albo 'auto' (domyślnie) — wtedy Whisper
                        sam wybiera polski albo angielski dla każdego kawałka dźwięku.
         pii_types:     Zbiór typów encji do cenzurowania.
-        overlap_sec:   Długość zakładki między chunkami (s). Kompensuje encje na granicy.
-        device:        'cpu' (zalecane — CTranslate2 nie wspiera DirectML).
-        compute_type:  Typ obliczeń CTranslate2 ('int8' na CPU = najszybszy).
+        device:        'cpu' albo 'cuda' (karta NVIDIA). Karty AMD/Intel nie idą tędy, tylko przez
+                       `transcriber` (CTranslate2 nie wspiera Vulkana ani DirectML).
+        compute_type:  Typ obliczeń CTranslate2 ('int8' na CPU = najszybszy, 'int8_float16' na karcie).
         cpu_threads:   Liczba wątków roboczych CPU dla transkrypcji (domyślnie 8).
         beam_size:     Parametr beam search Whisper (1 = greedy, szybszy; 5 = dokładniejszy).
+        temperature:   0.0 = Whisper nie losuje, więc ten sam dźwięk daje zawsze ten sam tekst.
+        transcriber:   Opcjonalny zewnętrzny silnik transkrypcji (klient whisper-server z Vulkanem,
+                       patrz whisper_vulkan.py). Gdy jest podany, Faster-Whisper w ogóle się nie ładuje.
     """
 
     def __init__(
@@ -95,7 +107,6 @@ class AudioCensorEngine:
         model_size: str = "small",
         language: str = "auto",
         pii_types: set[str] | None = None,
-        overlap_sec: float = 0.5,
         device: str = "cpu",
         compute_type: str = "int8",
         cpu_threads: int = 8,
@@ -106,12 +117,12 @@ class AudioCensorEngine:
         self.language = language
         # język ostatnio rozpoznanego kawałka ("pl" albo "en"); od niego zależy model spaCy i reguły
         self.jezyk = language if language in JEZYKI else JEZYKI[0]
-        self.overlap_sec = overlap_sec
         self.beam_size = beam_size
         self.temperature = temperature
         self._transcriber = transcriber
 
-        # Załadowanie Faster-Whisper (lazy przy pierwszym process_chunk)
+        # Faster-Whisper ładujemy dopiero przy pierwszej transkrypcji (właściwość `whisper` niżej):
+        # model waży setki MB, a z zewnętrznym `transcriber` nie jest w ogóle potrzebny
         self._model_size = model_size
         self._device = device
         self._compute_type = compute_type
@@ -241,94 +252,8 @@ class AudioCensorEngine:
         )
         return words
 
-    # ── Publiczne API ─────────────────────────────────────────────────────────
-
-    def process_chunk(
-        self,
-        pcm: np.ndarray,
-        chunk_start_sec: float,
-        stream_id: str = "default",
-        sample_rate: int = SAMPLE_RATE,
-    ) -> list[dict]:
-        """
-        Przetwarza chunk PCM i zwraca wykryte przedziały PII.
-
-        Args:
-            pcm:            Bufor PCM mono float32 w zakresie [-1.0, 1.0].
-                            Musi być próbkowany z częstotliwością `sample_rate`.
-            chunk_start_sec: Pozycja czasowa początku chunka w całym strumieniu (s).
-            stream_id:      Identyfikator strumienia — izoluje stan zakładki.
-            sample_rate:    Częstotliwość próbkowania wejściowego PCM.
-                            Zostanie przewyżkowany do 16 kHz jeśli różni się.
-
-        Returns:
-            Lista dict z kluczami:
-                entity_type (str), text (str),
-                start_sec (float), end_sec (float), censor (bool).
-        """
-        # Normalizacja do float32 mono 16 kHz
-        pcm = self._normalize_pcm(pcm, sample_rate)
-
-        state = self._get_state(stream_id)
-
-        # Dołącz zakładkę z poprzedniego chunka
-        if state.overlap_pcm.size > 0:
-            combined_pcm = np.concatenate([state.overlap_pcm, pcm])
-            combined_offset = state.overlap_start_sec
-        else:
-            combined_pcm = pcm
-            combined_offset = chunk_start_sec
-
-        # Zapisz nową zakładkę (koniec bieżącego chunka)
-        overlap_samples = int(self.overlap_sec * SAMPLE_RATE)
-        state.overlap_pcm = pcm[-overlap_samples:].copy() if len(pcm) > overlap_samples else pcm.copy()
-        state.overlap_start_sec = chunk_start_sec + (len(pcm) - len(state.overlap_pcm)) / SAMPLE_RATE
-
-        # Transkrypcja
-        words = self._transcribe_pcm(combined_pcm, chunk_offset_sec=combined_offset)
-
-        # Filtruj słowa już przetworzone (z zakładki poprzedniego chunka)
-        words = [w for w in words if w.end > state.processed_up_to_sec]
-
-        # Detekcja PII
-        spans = self._pii.detect(words)
-
-        # Aktualizuj wskaźnik przetworzonych sekund
-        # (zakładka będzie ponownie przetworzona w następnym chunka — OK)
-        state.processed_up_to_sec = chunk_start_sec + len(pcm) / SAMPLE_RATE - self.overlap_sec
-
-        logger.debug(
-            "stream='%s' chunk=[%.2f, %.2f] → %d encji PII",
-            stream_id, chunk_start_sec,
-            chunk_start_sec + len(pcm) / SAMPLE_RATE,
-            len(spans),
-        )
-
-        return [s.to_dict() for s in spans]
-
-    def process_file(
-        self,
-        pcm: np.ndarray,
-        sample_rate: int = SAMPLE_RATE,
-        stream_id: str = "file",
-        return_transcript: bool = False,
-    ) -> list[dict] | tuple[list[dict], str]:
-        """
-        Wygodna metoda — przetwarza cały plik PCM jednym wywołaniem (tryb offline).
-        Resetuje stan po zakończeniu. Zwraca wszystkie encje PII (i opcjonalnie pełny tekst transkrypcji).
-        """
-        self.reset_stream(stream_id)
-        pcm = self._normalize_pcm(pcm, sample_rate)
-        words = self._transcribe_pcm(pcm, chunk_offset_sec=0.0)
-        spans = self._pii.detect(words)
-        self.reset_stream(stream_id)
-        span_dicts = [s.to_dict() for s in spans]
-        if return_transcript:
-            transcript = " ".join(w.word.strip() for w in words if w.word.strip())
-            return span_dicts, transcript
-        return span_dicts
-
-    # ── Wyciszanie PCM (helper dla brokera / testów) ──────────────────────────
+    # ── Wyciszanie PCM ────────────────────────────────────────────────────────
+    # metoda statyczna, bo nie potrzebuje modelu: pracownik mowy woła ją na gotowych przedziałach
 
     @staticmethod
     def mute_pcm(
@@ -342,7 +267,7 @@ class AudioCensorEngine:
 
         Args:
             pcm:         Bufor PCM float32 mono.
-            intervals:   Lista dict z kluczami start_sec i end_sec (output process_chunk).
+            intervals:   Lista dict z kluczami start_sec i end_sec (wynik glos.wykryj_w_kawalku).
             sample_rate: Częstotliwość próbkowania.
             mode:        'silence' — zastępuje próbki zerami;
                          'beep'    — nakłada ton 1 kHz.
@@ -371,34 +296,3 @@ class AudioCensorEngine:
                 )
 
         return result
-
-    # ── Narzędzia wewnętrzne ──────────────────────────────────────────────────
-
-    @staticmethod
-    def _normalize_pcm(pcm: np.ndarray, source_rate: int) -> np.ndarray:
-        """
-        Upewnia się, że PCM jest float32 mono 16 kHz.
-        Przewyżkowuje liniowo jeśli source_rate != 16000.
-        """
-        # Konwersja int → float32
-        if pcm.dtype == np.int16:
-            pcm = pcm.astype(np.float32) / 32768.0
-        elif pcm.dtype == np.int32:
-            pcm = pcm.astype(np.float32) / 2_147_483_648.0
-        elif pcm.dtype != np.float32:
-            pcm = pcm.astype(np.float32)
-
-        # Stereo → mono
-        if pcm.ndim == 2:
-            pcm = pcm.mean(axis=1)
-
-        # Resampling (prosta interpolacja liniowa — wystarczy dla Whisper)
-        if source_rate != SAMPLE_RATE:
-            target_len = int(len(pcm) * SAMPLE_RATE / source_rate)
-            pcm = np.interp(
-                np.linspace(0, len(pcm) - 1, target_len),
-                np.arange(len(pcm)),
-                pcm,
-            ).astype(np.float32)
-
-        return pcm

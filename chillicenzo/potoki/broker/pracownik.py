@@ -1,10 +1,14 @@
 # proces z modelem dla brokera: twarze, tekst albo mowa (kazdy w osobnym procesie, wiec licza naraz)
-# klatki czyta prosto z pamieci wspolnej, a brokerowi odsyla tylko ramki do zamazania
-# sam niczego nie zamazuje (robi to cenzor w C, dopiero jak twarze i tekst oddadza ramki tej samej klatki)
-#
+# po co osobne procesy: w jednym procesie Pythona modele czekalyby na siebie (GIL i blokada karty),
+# a tak system rozdziela je na rdzenie procesora i blad jednego modelu nie wywraca pozostalych
+# - twarze i tekst: klatki czytaja prosto z pamieci wspolnej, a brokerowi odsylaja tylko ramki do zamazania;
+#   same niczego nie zamazuja (robi to cenzor w C, dopiero jak twarze i tekst oddadza ramki tej samej klatki)
+# - mowa: dostaje kawalki dzwieku, szuka w nich danych osobowych, a ocenzurowany dzwiek
+#   (ton w miejscu danych, opcjonalnie zmieniona wysokosc glosu) wysyla rura do ffmpeg, ktory sklada wynik
+# przebieg: wczytanie modelu -> zgloszenie sie brokerowi -> petla wiadomosci (patrz main na dole pliku)
+# proces uruchamia uruchom.py, recznie mozna tak:
 # python -m chillicenzo.potoki.broker.pracownik --rola twarze|tekst|mowa --id ID [--fps F]
-#        [--zdjecie plik ...] [--wynik plik.json] [--atrapy tak|blad]
-# --atrapy = proste atrapy modeli zamiast prawdziwych (do testow, tak jak w testy/test_potok_wideo.py)
+#        [--szerokosc S --wysokosc W] [--zdjecie plik ...] [--wynik plik.json] [--na-zywo]
 
 import _winapi
 import argparse
@@ -23,7 +27,7 @@ import uuid
 import cv2
 import numpy as np
 
-from chillicenzo.potoki.audio.audio_censor_engine import AudioCensorEngine, _StreamState
+from chillicenzo.potoki.audio.audio_censor_engine import AudioCensorEngine
 from chillicenzo.potoki.broker import wspolne as w
 
 log = logging.getLogger("pracownik")
@@ -40,9 +44,6 @@ CISZA_BEZ_ANALIZY_S = 7.0
 # gotowy dzwiek tez nie trzyma obrazu dluzej niz tyle (opoznienie dzwieku roslo po kazdym spoznieniu
 # i samo potrafilo zatrzymac strumien); mniej niz CISZA_BEZ_ANALIZY_S, zeby gotowy dzwiek zdazyl przed cisza
 MAKS_CZEKANIE_OBRAZU_S = 6.0
-
-# na ile kratek dzielimy krotszy bok twarzy (tak jak twarze.KRATKI_TWARZY)
-KRATKI_TWARZY = 8
 
 
 # ---------- klatka yuv420p z pamieci -> BGR ----------
@@ -104,71 +105,20 @@ def rozmiar_kopii(szer, wys, maks_szer, maks_wys):
     return (nowa_szer, nowa_wys), (szer / nowa_szer, wys / nowa_wys)
 
 
-# ---------- atrapy (do testow) ----------
-
-# zawsze widzi jedna twarz
-class AtrapaTwarzy:
-    def process_frame(self, frame, target_embedding, stream_id="default", fps=30.0, apply_blur=False,
-                      przesuniecie=None, rozmiar=None, skala=None, wycinek=None):
-        return [{"track_id": 1, "bbox": [100, 80, 160, 140], "censor": True}]
-
-    def reset_stream(self, stream_id="default"):
-        pass
-
-
-# zawsze widzi jeden napis w lewym gornym rogu
-class AtrapaTekstu:
-    def znajdz(self, klatka):
-        return [[[10, 10], [60, 10], [60, 30], [10, 30]]]
-
-    def odczytaj(self, klatka, lista_rogow, obroc=False):
-        return [("KR 4X921", 0.99) for _ in lista_rogow]
-
-
-# zawsze "slyszy" ten sam tekst z numerem telefonu (kompatybilna z wykryj_w_kawalku)
-class AtrapaMowy:
-    def __init__(self):
-        from chillicenzo.potoki.audio.pii_detector import PIISpan
-
-        class AtrapaPII:
-            def detect(self, slowa):
-                if any(s.word == "600" for s in slowa):
-                    return [PIISpan("PHONE", "600 123 456", 0.2, 0.5)]
-                return []
-
-        self._pii = AtrapaPII()
-        self._streams = {}
-
-    def _get_state(self, stream_id="default"):
-        if stream_id not in self._streams:
-            self._streams[stream_id] = _StreamState()
-        return self._streams[stream_id]
-
-    def reset_stream(self, stream_id="default"):
-        self._streams.pop(stream_id, None)
-
-    def _transcribe_pcm(self, probki, przesuniecie):
-        from chillicenzo.potoki.audio.pii_detector import WordToken
-
-        koniec = przesuniecie + len(probki) / 16000.0
-        tekst = "mój 0.0 numer 0.1 600 0.2 123 0.3 456 0.4".split()
-        wszystkie = [
-            WordToken(tekst[i], float(tekst[i + 1]), float(tekst[i + 1]) + 0.1)
-            for i in range(0, len(tekst), 2)
-        ]
-        return [s for s in wszystkie if s.end > przesuniecie and s.start < koniec]
-
-
 # ---------- twarze ----------
 
+# kazda z trzech klas ponizej (Twarze, Tekst, Mowa) ma te same metody, ktore wola main:
+# przetworz(polaczenie, miejsce, nr) -> lista wiadomosci do odeslania brokerowi,
+# dokoncz() -> (ostatnie wiadomosci, liczba do statystyk), po ostatniej klatce albo kawalku dzwieku
 class Twarze:
     rola = w.ROLA_TWARZE
 
     def __init__(self, argumenty, szerokosc, wysokosc):
-        from chillicenzo.potoki.wideo import twarze
+        # modele importujemy dopiero tutaj: kazdy proces wczytuje tylko biblioteki swojej roli
+        # (np. proces mowy nie laduje modeli twarzy), wiec startuje szybciej i zajmuje mniej pamieci
+        from chillicenzo.potoki.wideo import tekst, twarze
 
-        from chillicenzo.potoki.wideo import tekst
-
+        self.kratki = twarze.KRATKI_TWARZY
         self.fps = argumenty.fps
         self.strumien = uuid.uuid4().hex
         self.odkryte_klatki = 0  # z ilu czekajacych klatek zdjeto ramki rozpoznanego reportera
@@ -179,13 +129,6 @@ class Twarze:
         self.wstecz = twarze.RamkiWstecz(self.fps, szerokosc, wysokosc)
         # wykrywanie idzie na kopii zmniejszonej do rozmiaru wykrywania modelu (np. 4K -> 796x448),
         # ramki wracaja w pikselach pelnej klatki, a twarz do rozpoznawania wycinamy z pelnej klatki
-        self.kopia, self.skala = (szerokosc, wysokosc), (1.0, 1.0)
-        if argumenty.atrapy == "blad":
-            raise twarze.BrakDetektora("brak modelu")
-        if argumenty.atrapy:
-            self.silnik = AtrapaTwarzy()
-            self.wektor = None
-            return
         start = time.time()
         self.silnik = twarze.zrob_silnik(gpu_id=argumenty.gpu_id)
         self.wektor = twarze.wektor_reportera(self.silnik, argumenty.zdjecie or [])
@@ -206,16 +149,18 @@ class Twarze:
         # obraz BGR tylko w klatkach z wykrywaniem (w pozostalych tracker tylko przesuwa ramki)
         szer, wys = self.rozmiar
         klatka = None
-        if not hasattr(self.silnik, "czy_wykrywanie") or self.silnik.czy_wykrywanie(self.strumien):
+        if self.silnik.czy_wykrywanie(self.strumien):
             klatka = yuv_do_bgr(yuv, szer, wys, *self.kopia)
         skala = self.skala if self.kopia != self.rozmiar else None
 
+        # silnik wola to, gdy chce sprawdzic, czy twarz to reporter: wycina ja z pelnej klatki,
+        # bo na zmniejszonej kopii do wykrywania twarz bylaby za mala na pewne rozpoznanie
         def wycinek(x1, y1, x2, y2):
             return wycinek_bgr(yuv, szer, wys, x1, y1, x2, y2)
 
         ramki = []
         for twarz in self.silnik.process_frame(klatka, self.wektor, stream_id=self.strumien, fps=self.fps,
-                                               apply_blur=False, przesuniecie=(dx, dy), rozmiar=self.rozmiar,
+                                               przesuniecie=(dx, dy), rozmiar=self.rozmiar,
                                                skala=skala, wycinek=wycinek):
             if not twarz["censor"]:
                 # reporter rozpoznany dopiero teraz: odslaniamy go tez na klatkach, ktore jeszcze czekaja
@@ -226,18 +171,22 @@ class Twarze:
         czas = int((time.perf_counter() - start) * 1e6)
         return self.wyniki(self.wstecz.dodaj(nr, miejsce, ramki, (dx, dy)), czas)
 
+    # gotowe klatki -> wiadomosci WYNIK z ramkami dla cenzora
+    # ramka = (x1, y1, x2, y2, bok kratki pikselizacji, zapas dookola); czas = mikrosekundy liczenia (do statystyk)
     def wyniki(self, gotowe, czas=0):
         odpowiedzi = []
         for nr, miejsce, ramki in gotowe:
             lista = []
             for x1, y1, x2, y2 in ramki:
-                kratka = max(1, min(x2 - x1, y2 - y1) // KRATKI_TWARZY)
+                # kratka rosnie razem z twarza (patrz twarze.KRATKI_TWARZY)
+                kratka = max(1, min(x2 - x1, y2 - y1) // self.kratki)
                 lista.append((x1, y1, x2, y2, kratka, 0))
             wynik = w.wiadomosc(w.WIAD_WYNIK, self.rola, miejsce, nr, czas)
             w.dodaj_ramki(wynik, lista)
             odpowiedzi.append(wynik)
         return odpowiedzi
 
+    # koniec filmu: oddajemy klatki, ktore jeszcze czekaly w kolejce "wstecz"
     def dokoncz(self):
         self.silnik.reset_stream(self.strumien)
         reszta = self.wstecz.zakoncz()
@@ -258,18 +207,16 @@ class Tekst:
 
         self.tekst = tekst
         self.rozmiar = (szerokosc, wysokosc)
-        # tekst szukamy na kopii z dluzszym bokiem MAKS_BOK (np. 4K -> 1920x1080), jak w kopia_do_tekstu
+        # tekst szukamy na kopii z dluzszym bokiem MAKS_BOK (np. 4K -> 1920x1080):
+        # wykrywanie i tak by ja zmniejszalo, a mniejszy obraz szybciej zamienia sie z yuv na BGR
         self.kopia, skale = rozmiar_kopii(szerokosc, wysokosc, tekst.MAKS_BOK, tekst.MAKS_BOK)
         self.skala = max(skale)
         start = time.time()
-        if argumenty.atrapy:
-            detektor = AtrapaTekstu()
-        else:
-            detektor = tekst.zrob_detektor_tekstu(gpu_id=argumenty.gpu_id)
-            # rozgrzanie modelu w rozmiarze tego filmu (patrz Twarze)
-            detektor.znajdz(np.zeros((self.kopia[1], self.kopia[0], 3), np.uint8))
-            log.info("Detektor tekstu gotowy w %.1f s", time.time() - start)
-        self.w_tle = tekst.TekstWTle(detektor, rozmiar=(szerokosc, wysokosc), na_zywo=getattr(argumenty, "na_zywo", False))
+        detektor = tekst.zrob_detektor_tekstu(gpu_id=argumenty.gpu_id)
+        # rozgrzanie modelu w rozmiarze tego filmu (patrz Twarze)
+        detektor.znajdz(np.zeros((self.kopia[1], self.kopia[0], 3), np.uint8))
+        log.info("Detektor tekstu gotowy w %.1f s", time.time() - start)
+        self.w_tle = tekst.TekstWTle(detektor, rozmiar=(szerokosc, wysokosc), na_zywo=argumenty.na_zywo)
         self.ruch = tekst.RuchKamery()
         self.wysokosc = wysokosc
         self.miejsca = {}  # nr klatki -> miejsce w pamieci (klatka czeka na ramki z nastepnych wykryc)
@@ -298,7 +245,7 @@ class Tekst:
         for nr, _, ramki in gotowe:
             lista = []
             for x1, y1, x2, y2 in ramki:
-                # tak jak rozmaz_tekst: zapas dookola i kratka ok. polowy wysokosci litery
+                # zapas dookola napisu i kratka ok. 1/3 wysokosci ramki, zeby nie dalo sie nic odczytac
                 zapas = int((y2 - y1) * self.tekst.ZAPAS)
                 kratka = max(4, (y2 - y1 + 2 * zapas) // 3)
                 lista.append((x1, y1, x2, y2, kratka, zapas))
@@ -415,9 +362,16 @@ class TempoWyjscia:
         return wynik
 
 
+# mowa ma cztery watki, zeby nic na nic nie czekalo:
+# - watek wiadomosci (main): odbiera kawalki dzwieku od brokera i od razu zwalnia miejsce w pamieci wspolnej,
+# - "mowa-ai": sklada kawalki po chunk_s sekund i szuka w nich danych osobowych (Whisper),
+# - "mowa-rb-pisz" / "mowa-rb-czytaj": tylko przy zmianie glosu, przepuszczaja dzwiek przez ffmpeg (rubberband),
+# - "mowa-wyj": czeka, az dany fragment bedzie przeanalizowany, naklada ton i wysyla dzwiek rura do ffmpeg
+# wspolne dane watkow (przedzialy, bufor wyjscia, flagi) chroni jedna blokada self.lock / self.cond_wyj
 class Mowa:
     rola = w.ROLA_AUDIO
 
+    # szerokosc i wysokosc sa tylko po to, zeby wszystkie role tworzylo sie tak samo (patrz main)
     def __init__(self, argumenty, szerokosc, wysokosc):
         from chillicenzo.potoki.audio import glos
 
@@ -427,17 +381,16 @@ class Mowa:
         self.chunk_s = max(1.0, float(argumenty.chunk_s))
         self.chunk_probek = int(round(self.chunk_s * glos.CZESTOTLIWOSC))
         self.poltony = float(argumenty.poltony)
-        self.opoznienie_s = max(0.0, float(argumenty.opoznienie_s))
         self.rura_wyj_sciezka = argumenty.rura_audio_wyj
         self.lacznie_probek = 0
-        self.fps = float(getattr(argumenty, "fps", 0) or 0)
+        self.fps = float(argumenty.fps or 0)
         # ile ciszy poszlo zamiast dzwieku i ile spoznionego dzwieku przez to przepadlo (tylko na zywo)
         self.cisza_s = 0.0
         self.pominiete_s = 0.0
         # na zywo: rowne tempo wyjscia (TempoWyjscia); poczatkowe opoznienie = najdluzsze czekanie na analize:
         # blok 1 s + kawalek + zakladka (analiza konczy sie zakladke przed koncem kawalka) + czas liczenia
         self.tempo = None
-        if getattr(argumenty, "na_zywo", False) and self.rura_wyj_sciezka:
+        if argumenty.na_zywo and self.rura_wyj_sciezka:
             self.tempo = TempoWyjscia(self.chunk_s + glos.DOMYSLNA_ZAKLADKA + 1.0)
 
         self.lock = threading.Lock()
@@ -463,11 +416,9 @@ class Mowa:
         if self.rura_wyj_sciezka:
             self._uchwyt_rury = _utworz_rure_wyjsciowa(self.rura_wyj_sciezka)
 
+        # jak model sie nie wczyta, zamykamy rure, zeby ffmpeg po drugiej stronie nie czekal na nia bez konca
         try:
-            if argumenty.atrapy:
-                self.silnik = AtrapaMowy()
-            else:
-                self.silnik = glos.zrob_silnik_audio(watki=argumenty.watki_audio)
+            self.silnik = glos.zrob_silnik_audio(watki=argumenty.watki_audio)
         except BaseException:
             if self._uchwyt_rury is not None:
                 _winapi.CloseHandle(self._uchwyt_rury)
@@ -484,6 +435,10 @@ class Mowa:
             self._watek_wyj = threading.Thread(target=self._petla_wyjscia, name="mowa-wyj", daemon=True)
             self._watek_wyj.start()
 
+    # zmiana wysokosci glosu (bez zmiany tempa) w osobnym procesie ffmpeg z filtrem rubberband:
+    # surowe probki wchodza na jego wejscie, zmienione wychodza z wyjscia; 12 poltonow = dwa razy wyzej
+    # glos zmieniamy PRZED nalozeniem tonu, bo rubberband lekko rozmywa dzwiek w czasie
+    # i ton nalozony wczesniej wychodzilby znieksztalcony, a na brzegach slychac byloby resztki slow
     def _uruchom_rubberband(self):
         polecenie = [
             "ffmpeg", "-y", "-v", "error",
@@ -504,6 +459,8 @@ class Mowa:
         self._watek_rb_pisz.start()
         self._watek_rb_czytaj.start()
 
+    # blad z watku pobocznego: zapamietujemy pierwszy i budzimy pozostale watki, zeby sie zakonczyly;
+    # watek wiadomosci zglosi go przy najblizszym kawalku dzwieku (patrz przetworz)
     def _ustaw_blad(self, blad):
         with self.cond_wyj:
             if self.blad is None:
@@ -548,7 +505,8 @@ class Mowa:
             do_s = max(do_s, self.tempo.obraz_czeka_do(CISZA_BEZ_DZWIEKU_S))
         return max(0, min(int(do_s * self.glos.CZESTOTLIWOSC) - poz, self.glos.CZESTOTLIWOSC))
 
-    # watek AI: sklada kawalki po chunk_s (domyslnie 3 s) i analizuje rownolegle z wideo
+    # watek AI: sklada kawalki po chunk_s sekund (domyslnie 5 s) i analizuje rownolegle z wideo
+    # None w kolejce = koniec dzwieku; reszte krotsza niz chunk_s analizujemy na koncu
     def _petla_ai(self):
         bufor = np.empty(0, dtype=np.float32)
         start_sec = 0.0
@@ -586,6 +544,7 @@ class Mowa:
                 self.przeanalizowane_do_s = float("inf")
                 self.cond_wyj.notify_all()
 
+    # watek piszacy do rubberband: przekazuje surowe probki na wejscie ffmpeg
     def _petla_rb_pisz(self):
         try:
             while True:
@@ -600,6 +559,8 @@ class Mowa:
             if not self.anulowano:
                 self._ustaw_blad(blad)
 
+    # watek czytajacy z rubberband: odbiera probki ze zmieniona wysokoscia i odklada je do bufora wyjscia
+    # czas bloku liczymy z liczby odebranych probek (rubberband nie zmienia tempa, wiec czasy sie zgadzaja)
     def _petla_rb_czytaj(self):
         rozmiar_bloku = self.glos.CZESTOTLIWOSC * 4  # 1 s float32 mono
         try:
@@ -625,7 +586,8 @@ class Mowa:
             if not self.anulowano:
                 self._ustaw_blad(blad)
 
-    # watek wyjscia live: trzyma bloki az AI przeanalizuje je z zakladka, naklada ton beep i wysyla do rury
+    # watek wyjscia: trzyma bloki, az AI przeanalizuje je razem z zakladka, naklada ton i wysyla do rury
+    # (blok wyslany przed analiza moglby zawierac dane osobowe, ktorych jeszcze nie znamy)
     def _petla_wyjscia(self):
         plik = None
         try:
@@ -735,6 +697,8 @@ class Mowa:
                     pass
                 self._uchwyt_rury = None
 
+    # koniec dzwieku: czekamy na watki po kolei (analiza -> zmiana glosu -> wyjscie),
+    # zeby caly dzwiek doszedl do rury, i zapisujemy znalezione przedzialy do pliku dla uruchom.py
     def dokoncz(self):
         self.kolejka_ai.put(None)
         self._watek_ai.join()
@@ -764,10 +728,11 @@ class Mowa:
         if self.plik_wyniku:
             with open(self.plik_wyniku, "w", encoding="utf-8") as plik:
                 json.dump({"przedzialy": przedzialy, "sekundy": self.lacznie_probek / self.glos.CZESTOTLIWOSC}, plik)
-        if hasattr(self.silnik, "close"):
-            self.silnik.close()
+        self.silnik.close()
         return [], len(przedzialy)
 
+    # sprzatanie przy kazdym wyjsciu z procesu (tez po bledzie albo Stop): watki maja sie skonczyc,
+    # a nie wisiec na kolejce, rurze albo procesie ffmpeg
     def zamknij(self):
         self.anulowano = True
         self.kolejka_ai.put(None)
@@ -775,6 +740,8 @@ class Mowa:
             self._kolejka_rb.put(None)
         if self._proc_rb is not None and self._proc_rb.poll() is None:
             self._proc_rb.kill()
+        # watek wyjscia moze stac na ConnectNamedPipe (ffmpeg jeszcze nie otworzyl rury):
+        # otwieramy ja sami na chwile, zeby go odblokowac
         if self._uchwyt_rury is not None and not self._klient_polaczony and self.rura_wyj_sciezka:
             try:
                 with open(self.rura_wyj_sciezka, "rb"):
@@ -787,13 +754,15 @@ class Mowa:
         for watek in (self._watek_ai, self._watek_rb_pisz, self._watek_rb_czytaj, self._watek_wyj):
             if watek is not None and watek.is_alive():
                 watek.join(timeout=2.0)
-        if hasattr(self.silnik, "close"):
-            self.silnik.close()
+        self.silnik.close()
 
 
 ROLE = {"twarze": Twarze, "tekst": Tekst, "mowa": Mowa}
 
 
+# petla procesu: odbiera wiadomosci od brokera i przekazuje je klasie swojej roli
+# PRZETWORZ = nowa klatka albo kawalek dzwieku, OBRAZ = ile klatek poszlo juz do kodera (tylko mowa na zywo),
+# DOKONCZ = koniec danych (oddaj reszte), ZAMKNIJ albo zerwane polaczenie = koniec pracy
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--rola", required=True, choices=list(ROLE))
@@ -803,12 +772,10 @@ def main():
     parser.add_argument("--wysokosc", type=int, default=1080)
     parser.add_argument("--zdjecie", action="append")
     parser.add_argument("--wynik")
-    parser.add_argument("--atrapy", default="")
     parser.add_argument("--gpu-id", type=int, default=None)
     parser.add_argument("--chunk-s", type=float, default=5.0)
     parser.add_argument("--watki-audio", type=int, default=None)
     parser.add_argument("--poltony", type=float, default=0.0)
-    parser.add_argument("--opoznienie-s", type=float, default=6.0)
     parser.add_argument("--rura-audio-wyj", default=None)
     parser.add_argument("--na-zywo", action="store_true")
     argumenty = parser.parse_args()

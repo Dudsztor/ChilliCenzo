@@ -1,1 +1,1 @@
-# potok wideo: twarze (face_censor_engine.py), tekst i tablice
+# modele obrazu: twarze (twarze.py, face_censor_engine.py, retinaface.py) oraz tekst i tablice (tekst.py)

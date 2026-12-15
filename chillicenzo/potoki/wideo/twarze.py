@@ -1,5 +1,11 @@
-# twarze: nasz model z face_censor_engine.py (wykrywanie, sledzenie, rozpoznawanie reportera, rozmycie)
-# tutaj tylko jego tworzenie i wektor cech reportera
+# twarze: przygotowanie silnika z face_censor_engine.py (wykrywanie, sledzenie, rozpoznawanie reportera)
+# i wszystko, czego silnik sam nie robi:
+# - wybor karty graficznej i pilnowanie, zeby na karcie liczyl naraz tylko jeden model (BLOKADA_KARTY),
+# - rozmiar obrazu do wykrywania dopasowany do proporcji filmu,
+# - wektor cech reportera ze zdjec (reportera NIE zamazujemy, wszystkich pozostalych tak),
+# - "rozmycie wstecz" (RamkiWstecz): twarz zamazujemy tez na kilku klatkach sprzed jej wykrycia
+# ten modul tylko ZNAJDUJE ramki twarzy; samo zamazanie robi cenzor (broker/cenzor.c),
+# a modul uruchamia pracownik twarzy (broker/pracownik.py, klasa Twarze) w osobnym procesie
 
 import ctypes
 import logging
@@ -15,11 +21,15 @@ log = logging.getLogger(__name__)
 # domyslna karta DirectML: None = automatyczny wybor dyskretnego GPU przez DXGI (albo zmienna CHILLICENZO_GPU_ID)
 _env_gpu = os.environ.get("CHILLICENZO_GPU_ID")
 KARTA_GRAFICZNA = int(_env_gpu) if _env_gpu else None
+# numer karty znaleziony przez wykryj_najlepsze_gpu_dml (None = jeszcze nie szukalismy)
 _WYKRYTE_GPU_DML = None
 
 
+# numer karty graficznej z najwieksza wlasna pamiecia (VRAM), czyli zwykle tej "prawdziwej":
+# laptop ma czesto dwie karty (slaba zintegrowana i mocna dedykowana), a DirectML domyslnie bierze pierwsza
+# pytamy Windows (DXGI) przez ctypes, zeby nie dokladac osobnej biblioteki; programowe "karty" pomijamy
+# jak cokolwiek sie nie uda, zwracamy 0 (pierwsza karta), bo to lepsze niz blad calego zadania
 def wykryj_najlepsze_gpu_dml():
-    """Zwraca indeks adaptera DXGI o najwiekszej dedykowanej pamieci VRAM (pomija renderery programowe)."""
     global _WYKRYTE_GPU_DML
     if _WYKRYTE_GPU_DML is not None:
         return _WYKRYTE_GPU_DML
@@ -97,8 +107,9 @@ def wykryj_najlepsze_gpu_dml():
         return 0
 
 
+# numer karty dla DirectML, w kolejnosci: argument, zmienna CHILLICENZO_GPU_ID (czytana na biezaco,
+# a nie tylko przy imporcie), a na koncu karta wybrana automatycznie
 def pobierz_id_karty(gpu_id=None):
-    """Zwraca identyfikator GPU DirectML z argumentu, env CHILLICENZO_GPU_ID lub najlepszego adaptera DXGI."""
     if gpu_id is not None:
         return int(gpu_id)
     env = os.environ.get("CHILLICENZO_GPU_ID")
@@ -107,8 +118,11 @@ def pobierz_id_karty(gpu_id=None):
     if KARTA_GRAFICZNA is not None:
         return int(KARTA_GRAFICZNA)
     return wykryj_najlepsze_gpu_dml()
+
+
 # DirectML wywraca caly program (access violation), jak dwa modele licza na karcie w tym samym momencie
-# z roznych watkow (twarze w glownym, tekst w osobnym), wiec na karte wchodzi naraz tylko jeden model
+# z roznych watkow jednego procesu (np. wykrywanie tekstu i odczyt liter), wiec na karte wchodzi naraz
+# tylko jeden model; blokada dziala w obrebie procesu, a twarze i tekst maja osobne procesy
 BLOKADA_KARTY = threading.Lock()
 # dlugosc wektora cech twarzy w modelu buffalo_l
 DLUGOSC_WEKTORA = 512
@@ -126,9 +140,9 @@ class BrakDetektora(Exception):
 CO_ILE_KLATEK = int(os.environ.get("CHILLICENZO_TWARZE_CO_ILE") or "2")
 # dluzszy bok obrazu do wykrywania twarzy (RetinaFace, det_size 800x800)
 BOK_WYKRYWANIA = 800
-# na ile kratek dzielimy krotszy bok ramki twarzy przy pikselizacji
-# model mial kratke stala 12 px, wiec twarz blisko kamery (np. 1000 px w 4K) miala ok. 80 kratek i byla
-# calkiem rozpoznawalna; teraz kratka rosnie razem z twarza, a sama twarz (ramka ma zapas 25%) ma ok. 5 kratek
+# na ile kratek dzielimy krotszy bok ramki twarzy przy pikselizacji (rozmiar kratki liczy pracownik twarzy)
+# kratka stala, np. 12 px, bylaby zla: twarz blisko kamery (np. 1000 px w 4K) mialaby ok. 80 kratek i bylaby
+# calkiem rozpoznawalna; dlatego kratka rosnie razem z twarza, a sama twarz (ramka ma zapas 25%) ma ok. 5 kratek
 KRATKI_TWARZY = 8
 
 
@@ -146,6 +160,8 @@ ZAPAS_WSTECZ = 0.04
 BLISKO_KRAWEDZI = 0.5
 
 
+# kolejka klatek czekajacych na oddanie; "dane" to cokolwiek, co ma wrocic razem z klatka
+# (pracownik podaje tam numer miejsca klatki w pamieci wspolnej)
 class RamkiWstecz:
     def __init__(self, fps, szerokosc, wysokosc, sekundy=SEKUNDY_WSTECZ):
         # najwyzej 12 klatek: broker ma 32 miejsca na klatki, a tekst trzyma ich do 26
@@ -223,19 +239,6 @@ class RamkiWstecz:
         return gotowe
 
 
-# pikselizacja twarzy: wycinek zmniejszamy do kilku kratek i powiekszamy z powrotem
-# INTER_AREA = kratka ma srednia kolorow z calego swojego pola (bez ostrych pojedynczych pikseli)
-def rozmaz_twarz(klatka, x1, y1, x2, y2):
-    wycinek = klatka[y1:y2, x1:x2]
-    if wycinek.size == 0:
-        return
-    wys, szer = wycinek.shape[:2]
-    # bok kratki w pikselach, kratki sa kwadratowe
-    kratka = max(1, min(wys, szer) // KRATKI_TWARZY)
-    male = cv2.resize(wycinek, (max(1, szer // kratka), max(1, wys // kratka)), interpolation=cv2.INTER_AREA)
-    klatka[y1:y2, x1:x2] = cv2.resize(male, (szer, wys), interpolation=cv2.INTER_NEAREST)
-
-
 # rozmiar obrazu do wykrywania twarzy dopasowany do proporcji filmu
 # model domyslnie wpisuje klatke w kwadrat 800x800, wiec przy filmie 16:9 prawie polowa to czarne pole,
 # ktore i tak trzeba przeliczyc; 800x448 daje ta sama skale twarzy, a wykrywanie trwa ok. 8 zamiast 14 ms
@@ -252,11 +255,8 @@ def rozmiar_wykrywania(szerokosc, wysokosc):
     return szer, wys
 
 
-# ustawienie rozmiaru wykrywania w modelu
+# ustawienie rozmiaru wykrywania w modelu (dwa pola, bo model trzyma rozmiar biezacy i liste dozwolonych)
 def ustaw_rozmiar(silnik, rozmiar):
-    # atrapa w testach nie ma modelu wykrywania
-    if not hasattr(silnik, "det_model"):
-        return
     silnik.det_model.input_size = rozmiar
     silnik.det_model.input_sizes = [rozmiar]
 
@@ -275,8 +275,8 @@ def rozmiar_dla_zdjecia(szerokosc, wysokosc):
 
 
 # rozpoznawanie twarzy (czy to reporter) na karcie, z blokada
-# model liczyl to na procesorze, ok. 50 ms na twarz (przy 4K zatrzymywalo to glowny watek),
-# na karcie ok. 11 ms, a wektor wychodzi ten sam
+# silnik domyslnie liczy to na procesorze, ok. 50 ms na twarz (kazda twarz wstrzymywala kolejne klatki),
+# na karcie ok. 11 ms, a wektor wychodzi ten sam; podmieniamy wiec sesje modelu i jego get_feat
 # twarze liczymy po jednej, bo DirectML zwalnia na stale, jak dostaje rozne rozmiary wejscia
 # (rozna liczba twarzy naraz = rozny rozmiar)
 def rozpoznawanie_na_karcie(model, gpu_id=None):
@@ -330,6 +330,8 @@ def wykrywanie_z_blokada(model):
 
 
 # wczytanie modeli (pierwszy raz pobiera RetinaFace, ok. 12,5 MB, i buffalo_l, ok. 280 MB)
+# co_ile = co ile klatek wykrywamy twarze (None = CO_ILE_KLATEK)
+# rzuca BrakDetektora z opisem dla uzytkownika, jak brakuje biblioteki albo modelu
 def zrob_silnik(gpu_id=None, co_ile=None):
     try:
         from chillicenzo.potoki.wideo.face_censor_engine import FaceCensorEngine
@@ -347,8 +349,8 @@ def zrob_silnik(gpu_id=None, co_ile=None):
     # wykrywanie i rozpoznawanie twarzy licza na karcie, wiec dostaja blokade
     silnik.det_model.detect = wykrywanie_z_blokada(silnik.det_model)
     silnik.rec_model.get_feat = rozpoznawanie_na_karcie(silnik.rec_model, gpu_id=device_id)
-    # nasza pikselizacja zamiast tej z modelu (patrz KRATKI_TWARZY)
-    silnik.apply_pixel_blur = rozmaz_twarz
+    # w logu zapisujemy, na czym naprawde liczy model (DirectML albo procesor), bo gdy karta nie dziala,
+    # ONNX Runtime po cichu przechodzi na procesor i film liczy sie kilka razy dluzej
     dostawcy = silnik.det_model.session.get_providers() if hasattr(silnik.det_model, "session") else []
     log.info("Twarze ONNX Runtime: %s (gpu=%d)", dostawcy[0] if dostawcy else "?", device_id)
     return silnik
@@ -360,8 +362,7 @@ def wektor_reportera(silnik, sciezki):
     if not sciezki:
         return np.zeros(DLUGOSC_WEKTORA, dtype=np.float32)
 
-    import cv2
-
+    # import tutaj, bo proces pracownika bez zdjec reportera nie potrzebuje modulu szyfrowania
     from chillicenzo.dane import szyfrowanie
 
     zdjecia = []
@@ -380,7 +381,7 @@ def wektor_reportera(silnik, sciezki):
     # wektor liczy model, kazde zdjecie osobno, bo kazde dostaje swoj rozmiar wykrywania
     # (wczesniej bylo wykrywanie w rozmiarze zostawionym przez ostatni film albo rozgrzewanie, np. pionowym
     # 448x800, wiec twarz na poziomym zdjeciu wychodzila mniejsza)
-    stary_rozmiar = getattr(getattr(silnik, "det_model", None), "input_size", None)
+    stary_rozmiar = silnik.det_model.input_size
     wektory = []
     try:
         for zdjecie in zdjecia:

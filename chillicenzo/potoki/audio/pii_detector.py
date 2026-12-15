@@ -2,13 +2,13 @@
 pii_detector.py
 Warstwa detekcji danych wrażliwych (PII) w transkrypcie mowy.
 Działa na liście tokenów słów z timestampami (output Faster-Whisper).
-Izolowana od STT — można testować i konfigurować niezależnie.
+Nie zależy od silnika transkrypcji: dostaje gotowe słowa, więc działa tak samo z Faster-Whisper i whisper.cpp.
 """
 from __future__ import annotations
 
 import re
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import NamedTuple
 
 logger = logging.getLogger(__name__)

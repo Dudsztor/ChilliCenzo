@@ -1,4 +1,5 @@
-# zakladka "Do akceptacji": podglad przetworzonego filmu, Akceptuj / Odrzuc (WF-14)
+# zakladka "Do akceptacji": podglad przetworzonego filmu, Akceptuj / Odrzuc
+# czlowiek oglada wynik przed wydaniem, bo modele moga cos przeoczyc (twarz z profilu, niewyrazne slowo)
 # oryginalow tu nie pokazujemy, ogladac je moze tylko konto "archiwum" w zakladce "Archiwum"
 
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QListWidget, QMessageBox, QPushButton, QVBoxLayout, QWidget
@@ -12,7 +13,7 @@ from chillicenzo.uslugi import zadania
 
 # opis wyniku przetwarzania (wspolny z zakladka "Zaakceptowane")
 def opis_filmu(film):
-    # co zostalo wyciszone w mowie, zeby zatwierdzajacy mogl to sprawdzic
+    # co zostalo wyciszone w mowie, zeby osoba akceptujaca mogla to sprawdzic
     wyciszone = ", ".join(film.get("wyciszone", [])) or "nic"
     dzwiek = ""
     if film.get("nazwa_dzwieku"):

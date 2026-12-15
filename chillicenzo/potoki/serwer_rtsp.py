@@ -199,7 +199,7 @@ hls: false
 webrtc: false
 srt: false
 # MoQ (od v1.21 domyslnie wlaczony) slucha na stalym porcie 8892: drugi MediaMTX na tym komputerze
-# (np. testy przy dzialajacej aplikacji) albo inny program na tym porcie nie pozwolilby wystartowac
+# albo inny program na tym porcie nie pozwolilby wystartowac
 moq: false
 paths:
   ~^{PRZEDROSTEK_SCIEZKI}/[0-9a-zA-Z_-]+$:

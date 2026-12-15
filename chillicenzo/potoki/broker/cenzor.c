@@ -1,6 +1,7 @@
 // cenzor: pikselizuje ramki (twarze i tekst) w klatce yuv420p prosto w pamieci wspolnej
-// kazda kratka dostaje srednia jasnosc i kolor ze swojego pola (tak jak INTER_AREA w twarze.py / tekst.py),
-// wielkosc kratki przychodzi razem z ramka (liczy ja proces twarzy albo tekstu)
+// kazda kratka dostaje srednia jasnosc i kolor ze swojego pola, wiec z kratek nie da sie odtworzyc szczegolow
+// (twarzy ani liter); wielkosc kratki przychodzi razem z ramka (liczy ja proces twarzy albo tekstu)
+// pracujemy od razu na yuv420p, bez zamiany na RGB i z powrotem: to najszybsze i nic nie tracimy
 // kilka cenzorow moze pracowac naraz, kazdy na innej klatce
 //
 // cenzor.exe --id ID
@@ -9,6 +10,8 @@
 
 #include <stdlib.h>
 
+// pikselizacja prostokata (x0, y0)-(x1, y1) na jednej plaszczyznie obrazu (Y, U albo V):
+// dzielimy go na kratki i kazda kratke wypelniamy srednia z jej pikseli
 static void pikselizuj(uint8_t *plaszczyzna, uint32_t szer_pl, uint32_t wys_pl, uint32_t x0, uint32_t y0,
                        uint32_t x1, uint32_t y1, uint32_t kratka) {
     if (kratka < 1) kratka = 1;
@@ -32,7 +35,8 @@ static void pikselizuj(uint8_t *plaszczyzna, uint32_t szer_pl, uint32_t wys_pl, 
     }
 }
 
-// jedna ramka na wszystkich trzech plaszczyznach (U i V sa dwa razy mniejsze)
+// jedna ramka na wszystkich trzech plaszczyznach; w yuv420p kolor (U i V) ma dwa razy mniejsza rozdzielczosc
+// niz jasnosc (Y), wiec wspolrzedne i kratke dla U i V dzielimy przez 2
 static void zamaz(uint8_t *dane, uint32_t szer, uint32_t wys, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
                   uint32_t kratka) {
     uint32_t szer_uv = szer / 2, wys_uv = wys / 2;

@@ -19,23 +19,30 @@
 #include <stdbool.h>
 #include <stdlib.h>
 
+// broker ma jeden watek i obsluguje wszystkie procesy naraz przez port zakonczen (IOCP):
+// kazdy odczyt i zapis na rurze zlecamy systemowi "w tle", a petla w main odbiera kolejno zdarzenia
+// "operacja skonczona"; dzieki temu wolny proces nie wstrzymuje rozmowy z pozostalymi
+
 #define MAKS_PROCESOW 32
 // ile czekamy na gotowosc wszystkich procesow (modele wczytuja sie kilkanascie sekund)
 #define LIMIT_STARTU_MS 300000
 // ile moze nie byc zadnej wiadomosci w trakcie pracy, zanim uznamy, ze cos sie zawiesilo
 #define LIMIT_CISZY_MS 120000
 
-#define OP_POLACZENIE 1
-#define OP_ODCZYT 2
-#define OP_ZAPIS 3
+// rodzaj operacji zleconej systemowi (po nim poznajemy, co sie wlasnie skonczylo)
+#define OP_POLACZENIE 1  // nowy proces polaczyl sie z rura
+#define OP_ODCZYT 2      // przyszla wiadomosc od procesu
+#define OP_ZAPIS 3       // nasza wiadomosc zostala wyslana
 
 // etapy klatki w miejscu
-#define ETAP_NIC 0
-#define ETAP_WYKRYWANIE 1
-#define ETAP_CENZURA 2
-#define ETAP_GOTOWA 3
-#define ETAP_WYJSCIE 4
+#define ETAP_NIC 0          // miejsce puste
+#define ETAP_WYKRYWANIE 1   // czekamy na ramki od twarzy i tekstu
+#define ETAP_CENZURA 2      // cenzor zamazuje ramki
+#define ETAP_GOTOWA 3       // mozna zapisac, czeka na swoja kolej
+#define ETAP_WYJSCIE 4      // wyjscie przepisuje ja do kodera
 
+// jedna zlecona operacja; OVERLAPPED musi byc pierwszym polem, bo system oddaje nam wskaznik
+// na nie, a my rzutujemy go z powrotem na cala strukture
 typedef struct {
     OVERLAPPED ov;
     int op;
@@ -44,13 +51,15 @@ typedef struct {
     Wiadomosc w;
 } Operacja;
 
+// podlaczony proces; rola = 0, dopoki nie przysle WIAD_REJESTRACJA
 typedef struct {
     uint64_t id_polaczenia;
     HANDLE rura;
     uint32_t rola;
-    bool dokonczyl;
+    bool dokonczyl;        // odeslal WIAD_DOKONCZONE (oddal wszystko, co mial)
 } Proces;
 
+// co broker wie o klatce lezacej w danym miejscu pamieci wspolnej
 typedef struct {
     int etap;
     uint64_t nr;
@@ -114,12 +123,16 @@ static void dolicz_opoznienie(Opoznienie *o, uint32_t ms) {
 
 // ---------- rura ----------
 
+// blad nie do naprawienia: wypisujemy opis dla aplikacji i konczymy; aplikacja zabije reszte procesow
+// (nie probujemy ratowac klatki, bo moglaby wyjsc niezamazana)
 static void blad(const char *opis) {
     printf("BLAD %s\n", opis);
     fflush(stdout);
     exit(3);
 }
 
+// wyslanie wiadomosci do procesu bez czekania; kopia wiadomosci zyje w Operacji do konca zapisu
+// (zwalnia ja petla w main, gdy system zglosi OP_ZAPIS)
 static void wyslij_do(Proces *p, const Wiadomosc *w) {
     Operacja *op = (Operacja *)calloc(1, sizeof(Operacja));
     if (!op) blad("brak pamieci");
@@ -134,6 +147,7 @@ static void wyslij_do(Proces *p, const Wiadomosc *w) {
     }
 }
 
+// zlecenie odczytu nastepnej wiadomosci od procesu (wynik przyjdzie jako zdarzenie OP_ODCZYT)
 static bool czytaj_z(HANDLE rura, uint64_t id) {
     Operacja *op = (Operacja *)calloc(1, sizeof(Operacja));
     if (!op) return false;
@@ -208,6 +222,7 @@ static const char *nazwa_roli(uint32_t rola) {
     return "nieznany";
 }
 
+// wiadomosc bez danych (np. START, DOKONCZ) do pierwszego procesu danej roli, jesli taki jest
 static void wyslij_proste(uint32_t rola, uint32_t rodzaj) {
     Proces *p = proces_roli(rola, 0);
     if (!p) return;
@@ -224,6 +239,7 @@ static bool wszyscy_gotowi(void) {
 
 // ---------- klatki ----------
 
+// klatka skonczyla droge: producent moze wpisac w to miejsce nastepna
 static void zwolnij_miejsce(uint32_t m) {
     g_miejsca[m].etap = ETAP_NIC;
     InterlockedExchange(&naglowek(g_pamiec, m)->stan, MIEJSCE_WOLNE);
@@ -249,7 +265,6 @@ static void wysylaj_do_wyjscia(void) {
     }
 }
 
-// oba wykrywania oddaly ramki: do cenzora (cenzorzy po kolei) albo od razu do wyjscia
 // ramka z zapasem jako prostokat x0, y0, x1, y1 (tak jak liczy ja cenzor.c)
 static void obrys_ramki(const Ramka *r, uint32_t p[4]) {
     p[0] = r->x > r->zapas ? (uint32_t)r->x - r->zapas : 0;
@@ -304,6 +319,7 @@ static void polacz_ramki(Ramka *ramki, uint32_t *ile, uint32_t maks) {
     *ile = n;
 }
 
+// oba wykrywania oddaly ramki: do cenzora (cenzorzy po kolei) albo, bez ramek, od razu do wyjscia
 static void po_wykryciu(uint32_t m) {
     StanMiejsca *s = &g_miejsca[m];
     if (s->ile_ramek > MAKS_RAMEK) {
@@ -327,6 +343,7 @@ static void po_wykryciu(uint32_t m) {
     s->etap = ETAP_CENZURA;
 }
 
+// producent wpisal do pamieci nowa klatke albo kawalek dzwieku: rozsylamy do procesow z modelami
 static void nowa_klatka(const Wiadomosc *w) {
     uint32_t m = w->miejsce;
     if (m >= LICZBA_MIEJSC) blad("zly numer miejsca");
@@ -366,6 +383,7 @@ static void nowa_klatka(const Wiadomosc *w) {
     if (g_tekst) wyslij_do(proces_roli(ROLA_TEKST, 0), &out);
 }
 
+// proces twarzy albo tekstu oddal ramki dla klatki: dopisujemy je i sprawdzamy, czy to juz komplet
 static void wynik_wykrycia(Proces *p, const Wiadomosc *w) {
     uint32_t m = w->miejsce;
     if (m >= LICZBA_MIEJSC || g_miejsca[m].etap != ETAP_WYKRYWANIE || g_miejsca[m].nr != w->nr) {
@@ -389,6 +407,7 @@ static void wynik_wykrycia(Proces *p, const Wiadomosc *w) {
     if (s->czeka_na == 0) po_wykryciu(m);
 }
 
+// statystyki calego zadania do pliku json, ktory czyta uruchom.py (liczniki do okna "Statystyki" i do logu)
 static void zapisz_statystyki(double sekundy) {
     if (!g_plik_statystyk) return;
     FILE *f = fopen(g_plik_statystyk, "w");
@@ -434,6 +453,7 @@ static bool wszystko_dokonczone(void) {
     return true;
 }
 
+// reakcja na jedna wiadomosc od procesu (cala logika potoku zaczyna sie tutaj)
 static void obsluz(Proces *p, const Wiadomosc *w) {
     switch (w->rodzaj) {
         case WIAD_REJESTRACJA:
@@ -515,6 +535,8 @@ int main(int argc, char **argv) {
 
     g_iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
     if (!g_iocp) blad("nie udalo sie utworzyc kolejki zdarzen");
+    // 2 = producent i wyjscie (sa zawsze); dwie dodatkowe instancje rury na zapas, zeby proces,
+    // ktory laczy sie w chwili, gdy inny wlasnie zajal instancje, nie dostal odmowy
     int ile_czekamy = 2 + g_twarze + g_tekst + g_audio + g_cenzorzy;
     for (int i = 0; i < ile_czekamy + 2; ++i) czekaj_na_proces();
 
@@ -530,6 +552,8 @@ int main(int argc, char **argv) {
     ULONGLONG start_strumienia = 0;
     uint64_t pokazany_postep = (uint64_t)-1;
 
+    // glowna petla: czekamy najwyzej 100 ms na zdarzenie z rury, a potem (takze bez zdarzenia)
+    // sprawdzamy rzeczy zalezne od czasu: limity, postep, opoznienie, warunki zakonczenia
     while (1) {
         DWORD bajty = 0;
         ULONG_PTR klucz = 0;
@@ -578,8 +602,8 @@ int main(int argc, char **argv) {
             wyslij_proste(ROLA_PRODUCENT, WIAD_START);
         }
         if (!g_start && teraz - start_ms > LIMIT_STARTU_MS) blad("procesy nie wystartowaly na czas");
-        // po zapisaniu wszystkich klatek czekamy juz tylko na Whispera, ktory liczy cale nagranie naraz
-        // (dlugi film na procesorze to kilka minut bez wiadomosci), wiec wtedy limitu nie ma
+        // po zapisaniu wszystkich klatek czekamy juz tylko na proces mowy, ktory konczy ostatnie kawalki
+        // dzwieku i nie przysyla w tym czasie wiadomosci (na procesorze moze to potrwac), wiec wtedy limitu nie ma
         if (g_start && !g_dokoncz_wyslane && teraz - ostatnia_wiadomosc > LIMIT_CISZY_MS) {
             blad("przetwarzanie stoi (brak wiadomosci)");
         }

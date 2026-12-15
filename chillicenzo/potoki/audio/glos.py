@@ -1,7 +1,11 @@
-# glos: wyciszanie danych osobowych w mowie (WF-12) i zmiana wysokosci glosu wszystkich osob (WF-11)
-# dane osobowe znajduje nasz model z audio_censor_engine.py (Whisper + spaCy + wzorce)
-# i nasze dodatkowe reguly z reguly.py (liczby zapisane po swojemu, e-maile, "nazywam sie")
-# samo wyciszenie i zmiane glosu robi ffmpeg przy zapisie wyniku
+# glos: szukanie danych osobowych w mowie (imiona, adresy, numery), zeby mozna je bylo zagluszyc
+# ten modul odpowiada na pytanie "w ktorych sekundach padaja dane osobowe":
+# - wczytuje silnik mowy (Whisper) na najlepszym dostepnym sprzecie: CUDA -> Vulkan -> procesor,
+# - dane osobowe znajduje silnik z audio_censor_engine.py (Whisper + spaCy + wzorce)
+#   i nasze dodatkowe reguly z reguly.py (liczby zapisane po swojemu, e-maile, "nazywam sie"),
+# - wynik to lista przedzialow czasu {entity_type, start_sec, end_sec, slowa}
+# samego dzwieku tu nie zmieniamy: ton w miejscu danych i zmiane wysokosci glosu
+# robi pracownik mowy (broker/pracownik.py, klasa Mowa)
 
 import glob
 import logging
@@ -11,7 +15,6 @@ import time
 import numpy as np
 
 from chillicenzo.potoki.audio.reguly import dodatkowe_dane_osobowe
-from chillicenzo.potoki.ffmpeg import czytaj_dzwiek
 
 log = logging.getLogger(__name__)
 
@@ -31,25 +34,22 @@ BACKEND_AUDIO = os.environ.get("CHILLICENZO_BACKEND_AUDIO", "auto").strip().lowe
 WATKI_WHISPERA = int(os.environ.get("CHILLICENZO_WATKI_AUDIO") or str(max(4, min(8, (os.cpu_count() or 8) // 2))))
 
 
+# liczba watkow procesora dla Whispera: z argumentu, a jak go nie ma, to z WATKI_WHISPERA
+# (zmienna srodowiskowa CHILLICENZO_WATKI_AUDIO jest juz w niej uwzgledniona)
 def pobierz_watki_audio(watki=None):
-    """Zwraca liczbe watkow CPU dla Whispera z argumentu, env CHILLICENZO_WATKI_AUDIO lub WATKI_WHISPERA."""
     if watki is not None:
         return max(1, int(watki))
-    env = os.environ.get("CHILLICENZO_WATKI_AUDIO")
-    if env:
-        return max(1, int(env))
-    return max(1, int(WATKI_WHISPERA))
+    return max(1, WATKI_WHISPERA)
+
+
 # margines wyciszenia z kazdej strony (sekundy), bo czasy slow z Whispera sa przyblizone
 MARGINES = 0.35
-# domyslna zakladka miedzy chunkami w trybie strumieniowym (sekundy)
+# zakladka miedzy kolejnymi kawalkami dzwieku (sekundy): tyle konca poprzedniego kawalka
+# doklejamy na poczatek nastepnego, zeby slowo przeciete granica kawalkow bylo slyszane w calosci
 # 2 s zamiast 0,75: Whisper potrafi pominac mowe na samym koncu kawalka (dyktowany numer na granicy
 # kawalkow zniknal w calosci), a z dluzsza zakladka nastepny kawalek slyszy ja jeszcze raz w calosci;
 # Whisper liczy kawalek 5 s w ok. 0,3 s, wiec dluzsze okno (7 s) kosztuje niewiele
 DOMYSLNA_ZAKLADKA = 2.0
-# domyslny tryb maskowania danych osobowych w dzwieku ("beep" = ton 1 kHz, "silence" = cisza)
-DOMYSLNY_TRYB_CENZURY = "beep"
-CZESTOTLIWOSC_BEEPA = 1000
-AMPLITUDA_BEEPA = 0.4
 # na karcie graficznej NVIDIA (CUDA) Whisper rozpoznaje 39 s mowy w ok. 6 s zamiast 45 s na procesorze
 # i nie zabiera procesora obrazowi; int8_float16 = najszybszy typ na karcie, wynik taki sam
 TYP_NA_KARCIE = "int8_float16"
@@ -106,8 +106,10 @@ def silnik_na_karcie(AudioCensorEngine):
         return None
 
 
-def silnik_vulkan(AudioCensorEngine, model_name=None, gpu_id=None):
-    """Whisper przez whisper.cpp + Vulkan (AMD / Intel / NVIDIA bez CUDA), zwraca silnik albo None."""
+# Whisper przez whisper.cpp + Vulkan: droga dla kart AMD / Intel (i NVIDIA bez bibliotek CUDA)
+# model liczy osobny program whisper-server.exe, a my rozmawiamy z nim przez klienta (whisper_vulkan.py)
+# zwraca silnik albo None, jak nie ma serwera, pliku modelu albo sterownik sobie nie radzi
+def silnik_vulkan(AudioCensorEngine, model_name=None):
     from chillicenzo.potoki.audio.whisper_vulkan import (
         WhisperVulkanClient,
         znajdz_model_ggml,
@@ -126,7 +128,7 @@ def silnik_vulkan(AudioCensorEngine, model_name=None, gpu_id=None):
     klient = None
     try:
         beam = max(1, int(os.environ.get("CHILLICENZO_BEAM_CPU") or DOKLADNOSC_WHISPERA_CPU))
-        klient = WhisperVulkanClient(serwer, model, beam_size=beam, temperature=0.0, gpu_id=gpu_id)
+        klient = WhisperVulkanClient(serwer, model, beam_size=beam, temperature=0.0)
         # krotka proba rozgrzewa shadery Vulkan i od razu wyklucza zepsute sterowniki
         start = time.time()
         klient.transcribe_pcm(np.zeros(CZESTOTLIWOSC // 2, np.float32), 0.0)
@@ -139,7 +141,10 @@ def silnik_vulkan(AudioCensorEngine, model_name=None, gpu_id=None):
         return None
 
 
-# wczytanie modelu (Whisper pobiera sie sam przy pierwszym uzyciu)
+# wczytanie silnika mowy (Whisper pobiera sie sam przy pierwszym uzyciu) i modeli spaCy
+# kolejnosc prob: karta NVIDIA (CUDA) -> dowolna karta przez Vulkan -> procesor; bierzemy pierwsza,
+# ktora naprawde dziala, bo na karcie mowa liczy sie kilka razy szybciej i nie zabiera procesora obrazowi
+# rzuca BrakModeluMowy z instrukcja dla uzytkownika, jak czegos brakuje
 def zrob_silnik_audio(watki=None):
     try:
         import spacy
@@ -183,6 +188,7 @@ def zrob_silnik_audio(watki=None):
         silnik = AudioCensorEngine(
             model_size=model_name, beam_size=beam_cpu, temperature=0.0, cpu_threads=liczba_watkow
         )
+        # siegniecie po .whisper wczytuje model od razu, zeby brak modelu wyszedl tu, a nie w polowie filmu
         try:
             silnik.whisper
         except RuntimeError as blad:
@@ -198,6 +204,8 @@ def zrob_silnik_audio(watki=None):
         )
     else:
         log.info("Whisper wczytany w %.1f s (karta graficzna CUDA)", time.time() - start)
+    # samo siegniecie po .nlp wczytuje model spaCy: robimy to teraz, a nie przy pierwszym kawalku mowy,
+    # zeby pierwsze sekundy filmu nie czekaly na model
     start = time.time()
     silnik._pii.nlp
     log.info("spaCy wczytany w %.1f s", time.time() - start)
@@ -270,31 +278,10 @@ def _wykryj_pii_w_slowach(silnik, slowa, kawalek=False):
     return przedzialy
 
 
-# przedzialy z danymi osobowymi w dzwieku filmu (albo w osobnym pliku MP3)
-# zwraca liste slownikow {entity_type, text, start_sec, end_sec, censor, slowa} (pusta jak nie ma dzwieku)
-# slowa = ile slow zostalo wyciszonych w tym przedziale
-def znajdz_dane_osobowe(silnik, sciezka_filmu):
-    return znajdz_w_probkach(silnik, czytaj_dzwiek(sciezka_filmu, CZESTOTLIWOSC))
-
-
-# to samo, ale na gotowych probkach (float32, 16 kHz mono), np. zebranych ze strumienia RTSP przez brokera
-def znajdz_w_probkach(silnik, probki):
-    if probki is None or len(probki) == 0:
-        return []
-    log.info("Rozpoznawanie mowy: %.0f s dzwieku...", len(probki) / CZESTOTLIWOSC)
-    start = time.time()
-    try:
-        # osobno transkrypcja i wykrywanie, bo nasze reguly tez potrzebuja slow z czasami
-        slowa = silnik._transcribe_pcm(probki, 0.0)
-    except RuntimeError as blad:
-        # np. nie udalo sie pobrac modelu Whisper
-        raise BrakModeluMowy(str(blad))
-
-    log.info("Mowa rozpoznana w %.1f s, slow: %d", time.time() - start, len(slowa))
-    return _wykryj_pii_w_slowach(silnik, slowa)
-
-
-# strumieniowe wykrywanie PII na kolejnym chunku PCM (float32, 16 kHz mono) z zachowaniem zakladki per stream_id
+# dane osobowe w kolejnym kawalku dzwieku (probki float32, 16 kHz mono); start_sec = poczatek kawalka w filmie
+# do kawalka doklejamy zakladke z poprzedniego (pamieta ja stan strumienia stream_id w silniku),
+# a koncowke tego kawalka odkladamy jako zakladke dla nastepnego
+# zwraca przedzialy z czasami liczonymi od poczatku filmu (pusta lista = nic do wyciszenia)
 def wykryj_w_kawalku(silnik, probki, start_sec, stream_id="default", overlap_sec=DOMYSLNA_ZAKLADKA):
     if probki is None or len(probki) == 0:
         return []
@@ -324,6 +311,7 @@ def wykryj_w_kawalku(silnik, probki, start_sec, stream_id="default", overlap_sec
     try:
         slowa = silnik._transcribe_pcm(combined_pcm, combined_offset)
     except RuntimeError as blad:
+        # np. nie udalo sie pobrac modelu Whisper
         raise BrakModeluMowy(str(blad))
 
     # dane osobowe szukamy we wszystkich slowach okna, tez z zakladki: slowa przed liczba
@@ -334,37 +322,3 @@ def wykryj_w_kawalku(silnik, probki, start_sec, stream_id="default", overlap_sec
     if not slowa:
         return []
     return _wykryj_pii_w_slowach(silnik, slowa, kawalek=True)
-
-
-# filtr ffmpeg dla dzwieku: najpierw zmiana wysokosci glosu, potem maskowanie przedzialow
-# kolejnosc jest wazna: rubberband lekko rozmywa dzwiek w czasie, wiec cenzurujemy dopiero po nim,
-# inaczej na brzegach slychac resztki slow albo ton beep zostaje znieksztalcony
-# tryb="beep" naklada ton 1 kHz, tryb="silence" calkowicie wycisza
-# zwraca tekst do opcji -af albo None, jak nie ma nic do zrobienia
-def filtr_dzwieku(przedzialy, poltony, tryb=DOMYSLNY_TRYB_CENZURY):
-    if tryb not in ("beep", "silence"):
-        raise ValueError(f"Nieznany tryb cenzury dzwieku: {tryb}")
-    filtry = []
-
-    # zmiana wysokosci bez zmiany tempa, 12 poltonow = dwa razy wyzej
-    if poltony != 0:
-        filtry.append(f"rubberband=pitch={2 ** (poltony / 12):.5f}")
-
-    # cenzura w przedzialach PII
-    warunki = []
-    for przedzial in przedzialy:
-        if przedzial.get("censor", True):
-            warunki.append(f"between(t,{przedzial['start_sec']:.3f},{przedzial['end_sec']:.3f})")
-    if warunki:
-        wyrazenie = "+".join(warunki)
-        # apostrofy, bo przecinki w srodku wyrazenia oddzielalyby filtry
-        if tryb == "silence":
-            filtry.append(f"volume=enable='{wyrazenie}':volume=0")
-        else:
-            filtry.append(
-                f"aeval='if({wyrazenie},{AMPLITUDA_BEEPA}*sin(2*PI*{CZESTOTLIWOSC_BEEPA}*t),val(ch))':c=same"
-            )
-
-    if not filtry:
-        return None
-    return ",".join(filtry)

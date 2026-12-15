@@ -1,4 +1,4 @@
-# okno logowania: login, haslo i kod 2FA (WF-01)
+# okno logowania: login, haslo i kod 2FA
 # kod = 6 cyfr z aplikacji uwierzytelniajacej albo jednorazowy kod zapasowy XXXX-XXXX
 # nowe konto (albo po resecie przez admina) loguje sie bez kodu i od razu konczy konfiguracje
 
@@ -22,7 +22,8 @@ def poprawna_postac_kodu(kod):
 
 
 class OknoLogowania(QDialog):
-    # uwierzytelnianie to obiekt z metoda zaloguj() (chillicenzo.uslugi.logowanie albo atrapa w testach)
+    # uwierzytelnianie = chillicenzo.uslugi.logowanie.Uwierzytelnianie; okno dostaje gotowy obiekt
+    # (zamiast tworzyc go samo), bo ten sam obiekt idzie potem do okna glownego i "Mojego konta"
     def __init__(self, uwierzytelnianie):
         super().__init__()
         self.uwierzytelnianie = uwierzytelnianie

@@ -5,7 +5,7 @@ import logging
 import sys
 import threading
 
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
 from chillicenzo.dane import magazyn, reporterzy
 from chillicenzo.logi import ustaw_logi
@@ -42,13 +42,11 @@ app.aboutToQuit.connect(zatrzymaj_serwer)
 app.aboutToQuit.connect(magazyn.sprzatnij_na_koniec)
 
 # logowanie haslem i kodem z aplikacji (2FA), konta w zaszyfrowanym magazyn/uzytkownicy.json
-# atrapa (dowolne haslo, kod 000000) jest juz tylko w testach
 uwierzytelnianie = Uwierzytelnianie()
 
 try:
     sa_konta = uwierzytelnianie.czy_sa_konta()
 except magazyn.BladMagazynu as blad:
-    from PySide6.QtWidgets import QMessageBox
     QMessageBox.critical(None, "ChilliCenzo", f"{blad} Bez listy kont nie da się zalogować.")
     sys.exit(1)
 

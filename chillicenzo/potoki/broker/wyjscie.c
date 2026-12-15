@@ -1,4 +1,5 @@
-// wyjscie: dopisuje gotowe (ocenzurowane) klatki do koderka ffmpeg
+// wyjscie: dopisuje gotowe (ocenzurowane) klatki do kodera ffmpeg
+// osobny proces, zeby wolny koder wstrzymywal tylko zapis, a nie brokera i reszte potoku
 // klatki przychodza od brokera juz po kolei, a my piszemy je surowo (yuv420p) na stdout,
 // skad czyta je ffmpeg uruchomiony przez aplikacje (patrz uruchom.py)
 // w WIAD_ZROBIONE (dodatkowe1) odsylamy, ile ms klatka byla w potoku (do pomiaru opoznienia)
@@ -48,6 +49,7 @@ int main(int argc, char **argv) {
         QueryPerformanceCounter(&t0);
         NaglowekMiejsca *n = naglowek(pamiec, w.miejsce);
         uint8_t *dane = obraz(pamiec, w.miejsce);
+        // WriteFile moze zapisac mniej, niz prosimy (rura do kodera ma ograniczony bufor), stad petla
         uint32_t razem = 0;
         while (razem < n->dlugosc_obrazu) {
             DWORD zapisane = 0;

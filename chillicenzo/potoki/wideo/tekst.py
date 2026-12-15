@@ -1,11 +1,13 @@
-# tekst w kadrze i tablice rejestracyjne (WF-09)
+# tekst w kadrze i tablice rejestracyjne: szukanie miejsc, ktore trzeba zamazac
+# ten modul tylko ZNAJDUJE ramki z tekstem; samo zamazanie robi cenzor (broker/cenzor.c),
+# a modul uruchamia pracownik tekstu (broker/pracownik.py, klasa Tekst) w osobnym procesie
 # wykrywanie przez RapidOCR (model PP-OCRv4): najpierw szukamy miejsc, ktore wygladaja na tekst,
 # potem probujemy je odczytac i zostawiamy tylko te, gdzie naprawde sa litery albo cyfry
 # (sam detektor bierze za tekst np. toster, garnek albo wlosy)
 # wyjatek: kilka linijek jedna pod druga (kartka, ekran) rozmazujemy w calosci bez odczytu,
 # bo odczyt drobnego, pochylonego albo odwroconego druku czesto sie nie udaje (lepiej rozmazac za duzo)
 # wykrywamy co kilka klatek w osobnych watkach, a ramki trzymamy chwile przed i po wykryciu,
-# zeby rozmycie nie mrugalo (WF-10)
+# zeby rozmycie nie mrugalo (napis, ktory na jednej klatce widac, a na nastepnej nie, da sie odczytac)
 
 import logging
 import os
@@ -29,7 +31,7 @@ CO_ILE_KLATEK = 8
 # ile klatek po ostatnim wykryciu jeszcze rozmazujemy dane miejsce
 # 12 zamiast 6: kartka w ruchu miedzy wykryciami (na filmie z kartkami 95,6% -> 96,5%, a 18 nic juz nie dawalo)
 PAMIEC_KLATEK = 12
-# o ile powiekszamy ramke z kazdej strony (czesc wysokosci napisu)
+# o ile cenzor powieksza ramke z kazdej strony przy zamazywaniu (czesc wysokosci napisu)
 ZAPAS = 0.3
 # od jakiej pewnosci uznajemy, ze to tekst (0-1)
 # 0.3 zamiast 0.5: na filmie z kartkami 84% zamiast 79% linijek, ale wiecej ramek do odczytu
@@ -289,7 +291,8 @@ class DetektorTekstu:
         return self.sesje[rozmiar]
 
     # miejsca, ktore wygladaja na tekst: lista rogow (4 punkty, ramka moze byc pochylona)
-    # klatke wieksza niz MAKS_BOK zmniejszamy (zwykle dostajemy juz gotowa kopie, patrz kopia_do_tekstu)
+    # klatke wieksza niz BOK_WYKRYWANIA zmniejszamy (zwykle dostajemy juz kopie zmniejszona do MAKS_BOK,
+    # robi ja pracownik tekstu)
     def znajdz(self, klatka):
         wys, szer = klatka.shape[:2]
         # model wymaga wymiarow podzielnych przez 32
@@ -302,7 +305,7 @@ class DetektorTekstu:
         obraz = np.ascontiguousarray(obraz)[np.newaxis]
 
         sesja = self.sesja_dla((nowa_szer, nowa_wys))
-        # na karcie tylko jeden model naraz (patrz twarze.py)
+        # na karcie tylko jeden model naraz w tym procesie (patrz BLOKADA_KARTY w twarze.py)
         with BLOKADA_KARTY:
             mapa = sesja.run(None, {"obraz": obraz})[0]
         wykrywanie = getattr(self.ocr, "text_det", None) or self.ocr.text_detector
@@ -452,12 +455,7 @@ class PamiecOdczytow:
         self.nr_wykrycia += 1
 
 
-# ramki z tekstem na klatce jako [x1, y1, x2, y2]
-# pamiec = PamiecOdczytow (przy kolejnych klatkach filmu) albo None = czytamy wszystko
-def wykryj_tekst(detektor, klatka, pamiec=None):
-    return wybierz_napisy(detektor, klatka, znajdz_tekst(detektor, klatka), pamiec)
-
-
+# wykrywanie ma dwa etapy, zeby karta i procesor pracowaly naraz (patrz TekstWTle)
 # pierwszy etap (karta): miejsca, ktore wygladaja na tekst, zwraca (lista rogow, prostokaty, bloki)
 def znajdz_tekst(detektor, klatka):
     lista_rogow = detektor.znajdz(klatka)
@@ -465,7 +463,8 @@ def znajdz_tekst(detektor, klatka):
     return lista_rogow, prostokaty, znajdz_bloki(prostokaty)
 
 
-# drugi etap (procesor): ktore z tych miejsc to naprawde napisy, zwraca ramki do rozmycia
+# drugi etap (odczyt liter): ktore z tych miejsc to naprawde napisy, zwraca ramki [x1, y1, x2, y2] do rozmycia
+# pamiec = PamiecOdczytow (przy kolejnych klatkach filmu) albo None = czytamy wszystko
 def wybierz_napisy(detektor, klatka, znalezione, pamiec=None):
     lista_rogow, prostokaty, bloki = znalezione
     nr_teraz = pamiec.nr_wykrycia if pamiec is not None else 0
@@ -501,19 +500,6 @@ def wybierz_napisy(detektor, klatka, znalezione, pamiec=None):
     return wynik
 
 
-# mniejsza kopia klatki do szukania tekstu, zwraca (kopia, skala)
-# kopia 4K kosztuje glowny watek ok. 5 ms, a wykrywanie i tak by zmniejszalo obraz
-# skala = ile razy pomnozyc ramki, zeby pasowaly do pelnej klatki
-def kopia_do_tekstu(klatka):
-    wys, szer = klatka.shape[:2]
-    skala = max(wys, szer) / MAKS_BOK
-    if skala <= 1:
-        return klatka.copy(), 1.0
-    # zwykle skalowanie (INTER_LINEAR): ok. 1 ms przy 4K, INTER_AREA bylo ok. 8 ms, a tekst wychodzil ten sam
-    mala = cv2.resize(klatka, (round(szer / skala), round(wys / skala)), interpolation=cv2.INTER_LINEAR)
-    return mala, skala
-
-
 # ramka przesunieta z pozycji obrazu poczatek do koniec (laczne przesuniecia z RuchKamery),
 # z zapasem na niedokladnosc; predkosc = ruch obrazu w klatce docelowej (piksele na klatke)
 def przesun_ramke(ramka, poczatek, koniec, predkosc=0.0):
@@ -528,12 +514,13 @@ def przesun_ramke(ramka, poczatek, koniec, predkosc=0.0):
     return [round(x1 + dx - zapas), round(y1 + dy - zapas), round(x2 + dx + zapas), round(y2 + dy + zapas)]
 
 
-# wykrywanie tekstu w osobnym watku, rownolegle z twarzami
+# wykrywanie tekstu w tle: pracownik podaje klatki po kolei (dodaj) i dostaje z powrotem numery klatek
+# z gotowymi ramkami, z opoznieniem kilku-kilkunastu klatek
 # klatki czekaja chwile w kolejce, az beda znane wyniki dwoch nastepnych wykryc,
 # wiec rozmazujemy tez tekst, ktory dopiero sie pojawia (ramki z wykryc przed i po klatce)
 # dwoch, bo jedno wykrywanie moze nie zlapac tekstu (np. kartka rozmazana w ruchu)
-# dwa watki: wykrywanie (karta) i odczyt (procesor), wiec karta szuka tekstu na nastepnej klatce,
-# a w tym czasie procesor czyta poprzednia (po kolei ok. 130 ms na wykrycie, tak ok. 75 ms)
+# dwa watki: wykrywanie (karta) i odczyt liter, wiec karta szuka tekstu na nastepnej klatce,
+# a w tym czasie drugi watek czyta poprzednia (po kolei ok. 130 ms na wykrycie, tak ok. 75 ms)
 # ramki z wykryc przesuwamy razem z ruchem obrazu do kazdej klatki (patrz RuchKamery)
 class TekstWTle:
     # rozmiar = (szer, wys) pelnej klatki: ramki przesuniete poza kadr przycinamy (None = bez przycinania)
@@ -556,9 +543,12 @@ class TekstWTle:
         self.czas_odczytu = 0.0
         self.ile_wykryc = 0
 
-    # klatka = ta, ktora zapiszemy (moze miec juz rozmyte twarze)
-    # oryginal = ta sama klatka przed rozmyciem twarzy (moze byc zmniejszona), na niej szukamy tekstu
-    # skala = ile razy oryginal jest mniejszy od klatki (patrz kopia_do_tekstu)
+    # nr = numer klatki (kolejne liczby od 0)
+    # klatka = cokolwiek, co ma wrocic razem z ramkami tej klatki; pracownik podaje None,
+    # bo sama klatka lezy w pamieci wspolnej i nie ma po co jej kopiowac
+    # oryginal = obraz BGR, na ktorym szukamy tekstu (moze byc zmniejszony); potrzebny tylko w klatkach
+    # z wykrywaniem (nr podzielny przez CO_ILE_KLATEK), w pozostalych None
+    # skala = ile razy oryginal jest mniejszy od pelnej klatki (ramki przeliczamy na pelna klatke)
     # przesuniecie = (dx, dy) tresci wzgledem poprzedniej klatki w pikselach pelnej klatki (RuchKamery),
     # None = obraz stoi
     # zwraca liste gotowych klatek (nr, klatka, ramki tekstu)
@@ -692,23 +682,3 @@ class TekstWTle:
             if x2 > x1 and y2 > y1:
                 wynik.append([x1, y1, x2, y2])
         return wynik
-
-
-# rozmycie (pikseloza) prostokata z zapasem, zmienia klatke w miejscu
-def rozmaz_tekst(klatka, ramka):
-    wys_klatki, szer_klatki = klatka.shape[:2]
-    x1, y1, x2, y2 = ramka
-    zapas = int((y2 - y1) * ZAPAS)
-    x1 = max(0, x1 - zapas)
-    y1 = max(0, y1 - zapas)
-    x2 = min(szer_klatki, x2 + zapas)
-    y2 = min(wys_klatki, y2 + zapas)
-    if x2 <= x1 or y2 <= y1:
-        return
-
-    wycinek = klatka[y1:y2, x1:x2]
-    wys, szer = wycinek.shape[:2]
-    # kratka mniej wiecej jak polowa wysokosci litery, zeby nie dalo sie nic odczytac
-    kratka = max(4, wys // 3)
-    male = cv2.resize(wycinek, (max(1, szer // kratka), max(1, wys // kratka)), interpolation=cv2.INTER_AREA)
-    klatka[y1:y2, x1:x2] = cv2.resize(male, (szer, wys), interpolation=cv2.INTER_NEAREST)

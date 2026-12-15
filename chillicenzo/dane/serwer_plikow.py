@@ -5,7 +5,6 @@
 # serwer slucha tylko na 127.0.0.1 (nie widac go z sieci), nie ma listy plikow, a adres pliku zawiera
 # losowy token (256 bitow) i dziala tylko do wywolania cofnij(), czyli do konca przetwarzania albo ogladania
 
-import contextlib
 import logging
 import re
 import secrets
@@ -127,25 +126,12 @@ def wystaw(sciezka):
     return f"http://127.0.0.1:{port}/{token}{Path(sciezka).suffix.lower()}"
 
 
+# koniec uzycia pliku: adres przestaje dzialac (kto go zna, nie przeczyta juz jawnej tresci)
 def cofnij(adres):
     if not adres:
         return
     with blokada:
         pliki.pop(urlsplit(str(adres)).path.lstrip("/").split(".")[0], None)
-
-
-# czy to adres naszego serwera (a nie sciezka pliku)
-def czy_adres(tekst):
-    return str(tekst).startswith("http://127.0.0.1:")
-
-
-@contextlib.contextmanager
-def wystawiony(sciezka):
-    adres = wystaw(sciezka)
-    try:
-        yield adres
-    finally:
-        cofnij(adres)
 
 
 # koniec programu: zadne adresy juz nie dzialaja

@@ -39,7 +39,7 @@ class WatekWgrywania(QThread):
 
 
 class ZakladkaZadania(QWidget):
-    # moze_wgrywac = czy pokazac przyciski wgrywania i usuwania (tylko dla operatora)
+    # moze_wgrywac = czy pokazac przyciski wgrywania i usuwania (tylko dla administratora)
     def __init__(self, moze_wgrywac):
         super().__init__()
         self.filmy = []
@@ -52,7 +52,7 @@ class ZakladkaZadania(QWidget):
         self.przycisk_wgraj.clicked.connect(self.wgraj)  # po kliknieciu odpala sie wgraj()
         self.przycisk_usun = QPushButton("&Usuń zaznaczony")
         self.przycisk_usun.clicked.connect(self.usun)
-        # pobrac mozna tylko zaakceptowany film (WF-14)
+        # pobrac mozna tylko zaakceptowany film: wynik, ktorego nikt nie obejrzal, moze miec przeoczone dane osobowe
         self.przycisk_zapisz = QPushButton("&Zapisz wynik…")
         self.przycisk_zapisz.clicked.connect(self.zapisz_wynik)
 

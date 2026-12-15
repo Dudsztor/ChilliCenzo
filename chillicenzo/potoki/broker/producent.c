@@ -1,4 +1,5 @@
 // producent: film -> strumien RTSP -> klatki i dzwiek w pamieci wspolnej
+// film z pliku tez puszczamy przez RTSP, zeby plik i kamera na zywo szly dokladnie ta sama droga
 //
 // dwa procesy ffmpeg:
 //   odbiornik: serwer RTSP (tryb listen) na rtsp://127.0.0.1:PORT/film, dekoduje strumien na surowe klatki
@@ -25,7 +26,7 @@
 static uint8_t *g_pamiec;
 static HANDLE g_rura;
 static CRITICAL_SECTION g_blokada_rury;  // klatki i dzwiek wysylaja dwa watki
-static uint32_t g_kursor = 0;
+static uint32_t g_kursor = 0;  // od ktorego miejsca zaczynamy szukac wolnego (patrz wez_miejsce)
 
 // dzwiek
 static HANDLE g_rura_dzwieku = INVALID_HANDLE_VALUE;
@@ -52,6 +53,7 @@ static DWORD WINAPI watek_stopu(LPVOID nic) {
     return 0;
 }
 
+// wyslanie wiadomosci do brokera z blokada, zeby wiadomosci watku klatek i watku dzwieku sie nie przeplatly
 static void wyslij_wiadomosc(const Wiadomosc *w) {
     EnterCriticalSection(&g_blokada_rury);
     wyslij(g_rura, w);
@@ -124,6 +126,8 @@ static bool czytaj_dokladnie(HANDLE h, uint8_t *bufor, uint32_t ile) {
     return true;
 }
 
+// uruchomienie ffmpeg bez okna konsoli; wyjscie = uchwyt, na ktory idzie jego stdout (NULL = do naszego logu)
+// bledy ffmpeg (stderr) ida zawsze do naszego stderr, czyli do pliku logu procesu producenta
 static bool uruchom(char *polecenie, HANDLE wyjscie, PROCESS_INFORMATION *pi) {
     STARTUPINFOA si = {0};
     si.cb = sizeof(si);
@@ -135,6 +139,7 @@ static bool uruchom(char *polecenie, HANDLE wyjscie, PROCESS_INFORMATION *pi) {
     return CreateProcessA(NULL, polecenie, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, pi);
 }
 
+// czeka na koniec procesu i zwraca jego kod wyjscia (0 = ffmpeg skonczyl bez bledu)
 static DWORD kod_wyjscia(PROCESS_INFORMATION *pi) {
     DWORD kod = 1;
     WaitForSingleObject(pi->hProcess, INFINITE);
@@ -142,6 +147,7 @@ static DWORD kod_wyjscia(PROCESS_INFORMATION *pi) {
     return kod;
 }
 
+// blad: opis do logu, a brokerowi WIAD_BLAD, zeby od razu przerwal caly potok
 static void zglos_blad(const char *opis) {
     fprintf(stderr, "[producent] %s\n", opis);
     Wiadomosc w = {0};
@@ -314,6 +320,8 @@ int main(int argc, char **argv) {
     if (g_stop) CloseHandle(CreateThread(NULL, 0, watek_stopu, NULL, 0, NULL));
 
     // --- klatki ze strumienia do pamieci ---
+    // odbiornik pisze surowe klatki jedna za druga, kazda ma dokladnie bajty_klatki bajtow;
+    // czytamy je prosto do pamieci wspolnej (bez kopii posredniej) i zglaszamy brokerowi
     LARGE_INTEGER czestotliwosc;
     QueryPerformanceFrequency(&czestotliwosc);
     uint64_t klatki = 0;
@@ -380,6 +388,7 @@ int main(int argc, char **argv) {
     koniec.dodatkowe2 = (uint32_t)g_kawalki;
     wyslij_wiadomosc(&koniec);
 
+    // zostajemy do WIAD_ZAMKNIJ: gdybysmy wyszli wczesniej, broker uznalby zamkniecie rury za awarie
     while (odbierz(g_rura, &w)) {
         if (w.rodzaj == WIAD_ZAMKNIJ) break;
     }
