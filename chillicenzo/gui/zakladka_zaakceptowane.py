@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
 )
 
 from chillicenzo.dane import magazyn
+from chillicenzo.gui.dostepnosc import ustaw_liste
 from chillicenzo.gui.odtwarzacz import Odtwarzacz
 from chillicenzo.gui.zakladka_do_akceptacji import opis_filmu
 from chillicenzo.kontrakty import STATUS_ZAAKCEPTOWANY
@@ -22,8 +23,11 @@ class ZakladkaZaakceptowane(QWidget):
         self.lista.currentRowChanged.connect(self.wybierz_film)
         self.napis_pusto = QLabel("Brak zaakceptowanych filmów.")
 
+        self.lista.setAccessibleDescription("Enter: odtwórz wybrany film")
         lewa = QVBoxLayout()
-        lewa.addWidget(QLabel("Zaakceptowane filmy:"))
+        napis_listy = QLabel("&Filmy zaakceptowane:")
+        napis_listy.setBuddy(self.lista)
+        lewa.addWidget(napis_listy)
         lewa.addWidget(self.lista)
         lewa.addWidget(self.napis_pusto)
 
@@ -45,6 +49,8 @@ class ZakladkaZaakceptowane(QWidget):
         uklad.addLayout(lewa, 1)
         uklad.addLayout(prawa, 3)
 
+        ustaw_liste(self.lista, enter=lambda: self.odtwarzacz.odtworz_z_listy())
+        self.pierwsze_pole = self.lista
         self.odswiez()
 
     # wczytanie listy na nowo (np. po przejsciu na zakladke)
