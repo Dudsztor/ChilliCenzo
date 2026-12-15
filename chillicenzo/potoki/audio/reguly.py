@@ -30,8 +30,36 @@ def oczysc(slowo):
     return slowo.strip().strip(".,?!…:;\"'-").lower()
 
 
+# liczby mowione slowami: Whisper czesto zapisuje numer tak, jak go slyszy ("sześć siedem dwadzieścia")
+# jednosci tylko cale slowa (zeby "osiedle" nie bylo osiem), reszta po poczatku slowa, bo Whisper je przekreca
+# ("dwadześć" zamiast "dwadzieścia")
+LICZBY_JEDNOSCI = {"zero", "jeden", "jedna", "jedno", "dwa", "dwie", "trzy", "cztery", "pięć", "sześć", "siedem",
+                   "osiem", "dziewięć"}
+POCZATKI_DZIESIATEK = ["dziesię", "jedenaś", "dwanaś", "trzynaś", "czternaś", "piętnaś", "szesnaś", "siedemnaś",
+                       "osiemnaś", "dziewiętnaś", "dwadz", "trzydz", "czterdz", "pięćdz", "sześćdz", "siedemdz",
+                       "osiemdz", "dziewięćdz"]
+LICZBY_SETEK = {"sto", "dwieście", "trzysta", "czterysta", "pięćset", "sześćset", "siedemset", "osiemset",
+                "dziewięćset"}
+# tyle liczb mowionych slowami jedna po drugiej to juz numer (np. "dwa siedem jeden"), nawet bez podpowiedzi
+MIN_LICZB_SLOWAMI = 3
+
+
+# ile cyfr ma liczba zapisana slowem (0 = to nie liczba slowami)
+def cyfry_slowne(slowo):
+    tekst = oczysc(slowo)
+    if tekst in LICZBY_JEDNOSCI:
+        return 1
+    if tekst in LICZBY_SETEK:
+        return 3
+    if any(tekst.startswith(poczatek) for poczatek in POCZATKI_DZIESIATEK):
+        return 2
+    return 0
+
+
+# ile cyfr ma slowo: cyfry zapisane cyframi albo liczba slowami
 def ile_cyfr(slowo):
-    return len(re.findall(r"\d", slowo))
+    cyfry = len(re.findall(r"\d", slowo))
+    return cyfry if cyfry else cyfry_slowne(slowo)
 
 
 # czy w kilku slowach przed pozycja jest ktores z podpowiedzi
@@ -69,7 +97,9 @@ def znajdz_liczby(slowa):
             koniec += 1
 
         cyfry = sum(ile_cyfr(s.word) for s in slowa[i:koniec + 1])
-        if cyfry >= MIN_CYFR or jest_podpowiedz(slowa, i, PODPOWIEDZI_LICZB):
+        # kilka liczb jedna po drugiej (cyframi albo slowami) to dyktowany numer
+        kawalki = koniec - i + 1
+        if cyfry >= MIN_CYFR or kawalki >= MIN_LICZB_SLOWAMI or jest_podpowiedz(slowa, i, PODPOWIEDZI_LICZB):
             do = koniec
             # kod pocztowy albo numer domu -> zaraz za nim nazwa miasta/ulicy
             if jest_podpowiedz(slowa, i, PODPOWIEDZI_MIEJSCA) and do + 1 < len(slowa):
