@@ -46,6 +46,9 @@ MIN_ZNAKOW = 2
 # 1920 zamiast 1280: drobny druk na kartkach po zmniejszeniu do 1280 znikal (na filmie z kartkami
 # czytelny tekst rozmazany na ok. 90% powierzchni, teraz ok. 98%); 1080p idzie w pelnej rozdzielczosci
 MAKS_BOK = 1920
+# najdluzszy bok obrazu podawanego samemu modelowi wykrywania (odczyt liter dalej idzie z kopii MAKS_BOK)
+# mniejszy = szybsze wykrywanie, ale drobny druk moze zniknac; zmienna CHILLICENZO_TEKST_BOK nadpisuje
+BOK_WYKRYWANIA = min(MAKS_BOK, int(os.environ.get("CHILLICENZO_TEKST_BOK") or MAKS_BOK))
 # ile klatek najwyzej czeka w kolejce na wynik wykrywania tekstu
 MAKS_KOLEJKA = 3 * CO_ILE_KLATEK + 2
 # tryb na zywo: ile wykryc moze naraz czekac na wynik; jak wiecej, kolejne wykrywanie pomijamy i bierzemy
@@ -290,7 +293,7 @@ class DetektorTekstu:
     def znajdz(self, klatka):
         wys, szer = klatka.shape[:2]
         # model wymaga wymiarow podzielnych przez 32
-        skala = min(1.0, MAKS_BOK / max(wys, szer))
+        skala = min(1.0, BOK_WYKRYWANIA / max(wys, szer))
         nowa_szer = max(32, round(szer * skala / 32) * 32)
         nowa_wys = max(32, round(wys * skala / 32) * 32)
         obraz = klatka

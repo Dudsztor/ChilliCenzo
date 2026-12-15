@@ -1,8 +1,11 @@
+import os
+
 import cv2
 import numpy as np
-import onnxruntime as ort
-from insightface.app import FaceAnalysis
-from insightface.utils import face_align
+from insightface import model_zoo
+from insightface.utils import ensure_available, face_align
+
+from chillicenzo.potoki.wideo.retinaface import RetinaFace, sciezka_modelu
 
 # o tyle mnozymy predkosc zgubionej twarzy przy kazdym kroku (0.5 = szybko staje w miejscu)
 TLUMIENIE_ZGUBIONEJ = 0.5
@@ -14,6 +17,12 @@ MIN_WYKRYC = 2
 # film 1080p (wzorzec = wykrycie na kazdej klatce): odkryte twarze bez przesuwania za kamera 1,38%,
 # z przesuwaniem i zapasem 0,5 - 0,69%, z zapasem 1,5 - 0,53% (rozmazane pole 11,2% -> 12,6%)
 ZAPAS_RUCHU = 1.5
+# co ile klatek porownujemy ze zdjeciami reportera twarz, ktora (jeszcze) nie zostala w nim rozpoznana
+# 1 = przy kazdym wykryciu; rozpoznany reporter jest sprawdzany rzadziej (reverify_interval, 30 klatek)
+# wczesniej obie co 30 klatek: nieudane pierwsze porownanie (twarz wjezdza w kadr, ruch, telefon przy twarzy)
+# zostawialo reportera zakrytego na cala sekunde, a po trzech nieudanych pod rzad na kolejne
+# pomiar (film 4K 71 s, 7 zdjec reportera): reporter zakryty w 294 z 1652 klatek, po zmianie w 32
+PONOWNE_SPRAWDZENIE_OBCEGO = 1
 
 
 class FaceTracker:
@@ -136,23 +145,15 @@ class FaceCensorEngine:
         self.censor_policy = censor_policy
 
         det_providers = [("DmlExecutionProvider", {"device_id": gpu_device_id}), "CPUExecutionProvider"]
-        app = FaceAnalysis(name=model_pack, providers=det_providers)
-        app.prepare(ctx_id=gpu_device_id, det_size=det_size)
+        # wykrywanie: RetinaFace (wczesniej SCRFD det_10g z paczki modeli)
+        self.det_model = RetinaFace(
+            sciezka_modelu(), providers=det_providers, input_size=det_size, det_thresh=det_thresh)
 
-        self.det_model = app.models["detection"]
-        self.det_model.det_thresh = det_thresh
-
-        so = ort.SessionOptions()
-        so.enable_mem_pattern = False
-        so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-        self.det_model.session = ort.InferenceSession(
-            self.det_model.model_file, sess_options=so, providers=det_providers
-        )
-
-        self.rec_model = app.models["recognition"]
-        self.rec_model.session = ort.InferenceSession(
-            self.rec_model.model_file, providers=["CPUExecutionProvider"]
-        )
+        # rozpoznawanie: ArcFace z paczki modeli (pobierana przy pierwszym uzyciu)
+        katalog = ensure_available("models", model_pack)
+        self.rec_model = model_zoo.get_model(
+            os.path.join(katalog, "w600k_r50.onnx"), providers=["CPUExecutionProvider"])
+        self.rec_model.prepare(-1)
 
         self._streams = {}
 
@@ -286,10 +287,15 @@ class FaceCensorEngine:
         else:
             tracked_faces = tracker.predict_step()
 
+        # bez zdjec reportera (wektor z samych zer) nikt nie zostanie rozpoznany, wiec nie ma po co sprawdzac czesciej
+        jest_reporter = target_embedding is not None and bool(np.any(target_embedding))
         verify_jobs = []
         for tid, box, kps in tracked_faces:
             t_state = memory.get(tid)
-            needs_verify = t_state is None or (frame_idx - t_state["last_verified"]) >= self.reverify_interval
+            odstep = self.reverify_interval
+            if jest_reporter and t_state is not None and not t_state["is_bob"]:
+                odstep = min(odstep, PONOWNE_SPRAWDZENIE_OBCEGO)
+            needs_verify = t_state is None or (frame_idx - t_state["last_verified"]) >= odstep
             if needs_verify and kps is not None:
                 try:
                     if wycinek is not None:
