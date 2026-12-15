@@ -368,6 +368,8 @@ class TempoWyjscia:
 # - "mowa-rb-pisz" / "mowa-rb-czytaj": tylko przy zmianie glosu, przepuszczaja dzwiek przez ffmpeg (rubberband),
 # - "mowa-wyj": czeka, az dany fragment bedzie przeanalizowany, naklada ton i wysyla dzwiek rura do ffmpeg
 # wspolne dane watkow (przedzialy, bufor wyjscia, flagi) chroni jedna blokada self.lock / self.cond_wyj
+# --bez-analizy (na zywo bez opcji "Glos"): bez Whispera, tonu i zmiany glosu, oryginalny dzwiek idzie
+#   ta sama droga do rury, w tempie obrazu (bez watku "mowa-ai", wszystko jest od razu "przeanalizowane")
 class Mowa:
     rola = w.ROLA_AUDIO
 
@@ -380,7 +382,8 @@ class Mowa:
         self.strumien = uuid.uuid4().hex
         self.chunk_s = max(1.0, float(argumenty.chunk_s))
         self.chunk_probek = int(round(self.chunk_s * glos.CZESTOTLIWOSC))
-        self.poltony = float(argumenty.poltony)
+        self.bez_analizy = bool(argumenty.bez_analizy)
+        self.poltony = 0.0 if self.bez_analizy else float(argumenty.poltony)
         self.rura_wyj_sciezka = argumenty.rura_audio_wyj
         self.lacznie_probek = 0
         self.fps = float(argumenty.fps or 0)
@@ -391,12 +394,13 @@ class Mowa:
         # blok 1 s + kawalek + zakladka (analiza konczy sie zakladke przed koncem kawalka) + czas liczenia
         self.tempo = None
         if argumenty.na_zywo and self.rura_wyj_sciezka:
-            self.tempo = TempoWyjscia(self.chunk_s + glos.DOMYSLNA_ZAKLADKA + 1.0)
+            # bez analizy nie ma na co czekac: wystarczy zapas na blok
+            self.tempo = TempoWyjscia(1.0 if self.bez_analizy else self.chunk_s + glos.DOMYSLNA_ZAKLADKA + 1.0)
 
         self.lock = threading.Lock()
         self.cond_wyj = threading.Condition(self.lock)
         self.surowe_przedzialy = []
-        self.przeanalizowane_do_s = 0.0
+        self.przeanalizowane_do_s = float("inf") if self.bez_analizy else 0.0
         self.ai_zakonczone = False
         self.wyjscie_koniec = False
         self.anulowano = False
@@ -417,8 +421,10 @@ class Mowa:
             self._uchwyt_rury = _utworz_rure_wyjsciowa(self.rura_wyj_sciezka)
 
         # jak model sie nie wczyta, zamykamy rure, zeby ffmpeg po drugiej stronie nie czekal na nia bez konca
+        self.silnik = None
         try:
-            self.silnik = glos.zrob_silnik_audio(watki=argumenty.watki_audio)
+            if not self.bez_analizy:
+                self.silnik = glos.zrob_silnik_audio(watki=argumenty.watki_audio)
         except BaseException:
             if self._uchwyt_rury is not None:
                 _winapi.CloseHandle(self._uchwyt_rury)
@@ -426,8 +432,10 @@ class Mowa:
             raise
 
         self.kolejka_ai = queue.Queue()
-        self._watek_ai = threading.Thread(target=self._petla_ai, name="mowa-ai", daemon=True)
-        self._watek_ai.start()
+        self._watek_ai = None
+        if not self.bez_analizy:
+            self._watek_ai = threading.Thread(target=self._petla_ai, name="mowa-ai", daemon=True)
+            self._watek_ai.start()
 
         if self.rura_wyj_sciezka:
             if self.poltony != 0.0:
@@ -479,7 +487,8 @@ class Mowa:
         if self.tempo is not None:
             self.tempo.przyszlo(t1)
 
-        self.kolejka_ai.put(probki)
+        if not self.bez_analizy:
+            self.kolejka_ai.put(probki)
         if self.rura_wyj_sciezka:
             if self._kolejka_rb is not None:
                 self._kolejka_rb.put(probki)
@@ -656,7 +665,7 @@ class Mowa:
                         if p["end_sec"] > t0 and p["start_sec"] < t1
                     ]
 
-                ocenzurowany = AudioCensorEngine.mute_pcm(
+                ocenzurowany = blok if not lokalne else AudioCensorEngine.mute_pcm(
                     blok, lokalne, sample_rate=self.glos.CZESTOTLIWOSC, mode="beep"
                 )
                 # poczatek bloku, w ktory poszla juz cisza, pomijamy (reszta zostaje na swoim miejscu)
@@ -701,7 +710,8 @@ class Mowa:
     # zeby caly dzwiek doszedl do rury, i zapisujemy znalezione przedzialy do pliku dla uruchom.py
     def dokoncz(self):
         self.kolejka_ai.put(None)
-        self._watek_ai.join()
+        if self._watek_ai is not None:
+            self._watek_ai.join()
 
         if self._kolejka_rb is not None:
             self._kolejka_rb.put(None)
@@ -728,7 +738,8 @@ class Mowa:
         if self.plik_wyniku:
             with open(self.plik_wyniku, "w", encoding="utf-8") as plik:
                 json.dump({"przedzialy": przedzialy, "sekundy": self.lacznie_probek / self.glos.CZESTOTLIWOSC}, plik)
-        self.silnik.close()
+        if self.silnik is not None:
+            self.silnik.close()
         return [], len(przedzialy)
 
     # sprzatanie przy kazdym wyjsciu z procesu (tez po bledzie albo Stop): watki maja sie skonczyc,
@@ -754,7 +765,8 @@ class Mowa:
         for watek in (self._watek_ai, self._watek_rb_pisz, self._watek_rb_czytaj, self._watek_wyj):
             if watek is not None and watek.is_alive():
                 watek.join(timeout=2.0)
-        self.silnik.close()
+        if self.silnik is not None:
+            self.silnik.close()
 
 
 ROLE = {"twarze": Twarze, "tekst": Tekst, "mowa": Mowa}
@@ -778,6 +790,7 @@ def main():
     parser.add_argument("--poltony", type=float, default=0.0)
     parser.add_argument("--rura-audio-wyj", default=None)
     parser.add_argument("--na-zywo", action="store_true")
+    parser.add_argument("--bez-analizy", action="store_true")
     argumenty = parser.parse_args()
     logging.basicConfig(level=logging.INFO, stream=sys.stderr,
                         format=f"%(asctime)s [{argumenty.rola}] %(levelname)s %(message)s")

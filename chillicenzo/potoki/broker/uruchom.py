@@ -11,7 +11,8 @@
 # - z opcja "Glos" (i gdy film ma dzwiek): proces mowy oddaje ocenzurowany dzwiek rura, a drugi ffmpeg
 #   (muxer) laczy go na biezaco z zakodowanym obrazem,
 # - bez niej: koder zapisuje sam obraz, a na koncu dolaczamy do niego dzwiek z oryginalu bez zmian
-#   (na zywo nie ma "na koncu", wiec bez opcji "Glos" strumien wychodzi bez dzwieku)
+#   (na zywo nie ma "na koncu", wiec proces mowy dziala wtedy bez analizy: oryginalny dzwiek idzie
+#   ta sama rura do muxera, zgrany z obrazem)
 # jak cokolwiek sie nie uda, zabijamy wszystkie procesy i zadanie konczy sie bledem (bez wyniku):
 # lepiej nie oddac nic niz film ocenzurowany tylko czesciowo
 
@@ -329,8 +330,14 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
     if dlugosc_filmu is not None and dlugosc is not None:
         dlugosc_filmu = min(dlugosc_filmu, dlugosc)
     wszystkie_klatki = max(1, int(dlugosc_filmu * fps)) if dlugosc_filmu is not None else None
+    na_zywo = wyjscie_rtsp is not None
+    ma_dzwiek = ffmpeg.ma_dzwiek(zrodlo_dzwieku)
     # mowa tylko, jak jest co rozpoznawac
-    z_mowa = ustawienia.moduluj_glos and ffmpeg.ma_dzwiek(zrodlo_dzwieku)
+    z_mowa = ustawienia.moduluj_glos and ma_dzwiek
+    # na zywo bez opcji "Glos": oryginalny dzwiek przez proces mowy bez analizy (patrz opis na gorze)
+    przepusc_dzwiek = na_zywo and not ustawienia.moduluj_glos and ma_dzwiek
+    # dzwiek idzie na biezaco rura z procesu mowy do muxera
+    dzwiek_rura = z_mowa or przepusc_dzwiek
 
     id_zadania = uuid.uuid4().hex[:12]
     port = wolny_port()
@@ -340,18 +347,18 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
     rura_audio = rf"\\.\pipe\chillicenzo_audio_out_{id_zadania}"
     # plik_obrazu = tymczasowy plik z samym obrazem, do ktorego na koncu dolaczymy dzwiek z oryginalu
     # nie jest potrzebny, gdy dzwiek idzie na biezaco z procesu mowy albo gdy nadajemy na zywo
-    bez_dolaczania = z_mowa or (wyjscie_rtsp is not None)
+    bez_dolaczania = dzwiek_rura or na_zywo
     plik_obrazu = (wyjscie.with_name(wyjscie.stem + "_obraz" + wyjscie.suffix)
                    if (not bez_dolaczania and wyjscie is not None) else None)
-    na_zywo = wyjscie_rtsp is not None
     chunk_s = CHUNK_S_NA_ZYWO if na_zywo else CHUNK_S
     opcje_wyjscia = ffmpeg.opcje_wyjscia(wyjscie, wyjscie_rtsp)
     kodek_audio = ffmpeg.KODEK_AUDIO_NA_ZYWO if na_zywo else ffmpeg.KODEK_AUDIO
-    log.info("Broker: film %dx%d, %.2f kl/s, klatek ~%s, RTSP %s, wyjscie RTSP %s, twarze=%s, tekst=%s, mowa=%s",
+    log.info("Broker: film %dx%d, %.2f kl/s, klatek ~%s, RTSP %s, wyjscie RTSP %s, twarze=%s, tekst=%s, mowa=%s, "
+             "oryginalny dzwiek na zywo=%s",
              szer, wys, fps, wszystkie_klatki if wszystkie_klatki is not None else "live",
              ukryj_haslo(rtsp_url) if rtsp_url else f"port {port}",
              ukryj_haslo(wyjscie_rtsp) if wyjscie_rtsp else "-",
-             ustawienia.rozmazuj_twarze, ustawienia.rozmazuj_tekst, z_mowa)
+             ustawienia.rozmazuj_twarze, ustawienia.rozmazuj_tekst, z_mowa, przepusc_dzwiek)
 
     procesy = Procesy(folder_roboczy)
     start = time.time()
@@ -364,7 +371,7 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
             program("broker"), "--id", id_zadania,
             "--twarze", "1" if ustawienia.rozmazuj_twarze else "0",
             "--tekst", "1" if ustawienia.rozmazuj_tekst else "0",
-            "--audio", "1" if z_mowa else "0",
+            "--audio", "1" if dzwiek_rura else "0",
             "--cenzorzy", str(CENZORZY), "--statystyki", str(plik_statystyk),
         ], stdout=subprocess.PIPE)
         linijki = queue.Queue()
@@ -392,17 +399,19 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
             procesy.uruchom("twarze", polecenie, cwd=FOLDER_PROJEKTU, env=srodowisko)
         if ustawienia.rozmazuj_tekst:
             procesy.uruchom("tekst", wspolne + ["--rola", "tekst"], cwd=FOLDER_PROJEKTU, env=srodowisko)
-        if z_mowa:
+        if dzwiek_rura:
             polecenie_mowy = wspolne + [
                 "--rola", "mowa", "--wynik", str(plik_mowy),
                 "--chunk-s", str(chunk_s),
                 "--poltony", str(ustawienia.przesuniecie_poltonow),
                 "--rura-audio-wyj", rura_audio,
             ]
+            if przepusc_dzwiek:
+                polecenie_mowy += ["--bez-analizy"]
             procesy.uruchom("mowa", polecenie_mowy, cwd=FOLDER_PROJEKTU, env=srodowisko)
             czekaj_na_rure(rura_audio, procesy)
 
-        # 4. koder: surowe klatki z wyjscia; przy z_mowa koder koduje obraz do Matroski, a osobny
+        # 4. koder: surowe klatki z wyjscia; przy dzwieku z rury koder koduje obraz do Matroski, a osobny
         #    muxer laczy go bez przekodowania (-c:v copy) z live audio z rury mowy — dzieki temu
         #    wyjscie nigdy nie blokuje sie w oczekiwaniu na pierwszy kawalek z Whispera
         koder = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p",
@@ -416,7 +425,7 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
         if na_zywo:
             koder += ffmpeg.opcje_na_zywo(fps, opcje_kodera)
         koder += ["-pix_fmt", "yuv420p"]
-        if z_mowa:
+        if dzwiek_rura:
             koder += ["-f", "matroska", "pipe:1"]
             proces_kodera = procesy.uruchom("koder", koder, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             muxer = [
@@ -487,7 +496,7 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
         # 6. producent: zaczyna strumien RTSP, jak broker powie, ze wszyscy sa gotowi
         producent = [program("producent"), "--id", id_zadania,
                      "--szerokosc", str(szer), "--wysokosc", str(wys), "--fps", f"{fps:.3f}",
-                     "--audio", "1" if z_mowa else "0", "--port", str(port), "--dekodowanie", DEKODOWANIE,
+                     "--audio", "1" if dzwiek_rura else "0", "--port", str(port), "--dekodowanie", DEKODOWANIE,
                      "--stop", stop.nazwa]
         if rtsp_url is not None:
             producent += ["--rtsp-url", str(rtsp_url)]

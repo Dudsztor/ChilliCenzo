@@ -199,7 +199,7 @@ class ZakladkaNaZywo(QWidget):
         etykieta_poltonow = QLabel("&Przesunięcie głosu (półtony):")
         etykieta_poltonow.setBuddy(self.pole_poltony)
         uklad_opcji.addRow(etykieta_poltonow, self.pole_poltony)
-        uklad_opcji.addRow(QLabel("Bez opcji „Głos” strumień idzie bez dźwięku (mowa nie jest sprawdzana)."))
+        uklad_opcji.addRow(QLabel("Bez opcji „Głos” strumień idzie z oryginalnym dźwiękiem (mowa nie jest sprawdzana)."))
         etykieta_reportera = QLabel("&Reporter:")
         etykieta_reportera.setBuddy(self.pole_reporter)
         uklad_opcji.addRow(etykieta_reportera, self.pole_reporter)

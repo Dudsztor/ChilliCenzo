@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 SAMPLE_RATE = 16_000          # Whisper wymaga 16 kHz
 BEEP_FREQ_HZ = 1000           # częstotliwość tonu beepa (Hz)
-BEEP_AMPLITUDE = 0.4          # amplituda beepa (0.0–1.0)
+BEEP_AMPLITUDE = 0.04         # amplituda beepa (0.0–1.0); ~-28 dBFS, żeby nie raził
 
 
 # ── Stan strumienia ────────────────────────────────────────────────────────────
