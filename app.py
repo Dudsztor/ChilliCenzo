@@ -37,6 +37,9 @@ app = QApplication(sys.argv)
 wskaznik_fokusu = wlacz_wskaznik_fokusu(app)
 # lokalny serwer RTSP (tryb na zywo) konczymy razem z programem (po awarii zamknie go system, patrz serwer_rtsp)
 app.aboutToQuit.connect(zatrzymaj_serwer)
+# przy zamykaniu nic sie juz nie przetwarza (okno na to nie pozwala), wiec usuwamy pliki tymczasowe
+# i wylaczamy lokalne adresy jawnych filmow; po awarii zrobi to sprzatanie na starcie
+app.aboutToQuit.connect(magazyn.sprzatnij_na_koniec)
 
 # logowanie haslem i kodem z aplikacji (2FA), konta w zaszyfrowanym magazyn/uzytkownicy.json
 # atrapa (dowolne haslo, kod 000000) jest juz tylko w testach

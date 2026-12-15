@@ -9,6 +9,7 @@
 #
 # klucz (32 bajty = 256 bitow) jest w pliku poza folderem magazynu, w profilu uzytkownika Windows
 
+import io
 import json
 import os
 import struct
@@ -21,10 +22,16 @@ MAGIA = b"CCZ1"
 ROZMIAR_KAWALKA = 1024 * 1024
 DLUGOSC_KLUCZA = 32  # AES-256
 DLUGOSC_NONCE = 12
+DLUGOSC_ZNACZNIKA = 16
+# ile bajtow zajmuje w pliku jeden pelny kawalek (dlugosc, nonce, szyfrogram, znacznik)
+ROZMIAR_REKORDU = 4 + DLUGOSC_NONCE + ROZMIAR_KAWALKA + DLUGOSC_ZNACZNIKA
 
 # klucz w %APPDATA%\ChilliCenzo, a jak nie ma APPDATA (np. Linux), to w folderze domowym
 FOLDER_KLUCZA = Path(os.environ.get("APPDATA", Path.home())) / "ChilliCenzo"
-PLIK_KLUCZA = FOLDER_KLUCZA / "klucz_magazynu.bin"
+# procesy z modelami dostaja sciezke klucza w zmiennej srodowiskowej (sama sciezka, nie klucz),
+# zeby czytaly tym samym kluczem co program, ktory je uruchomil
+ZMIENNA_KLUCZA = "CHILLICENZO_PLIK_KLUCZA"
+PLIK_KLUCZA = Path(os.environ.get(ZMIENNA_KLUCZA) or FOLDER_KLUCZA / "klucz_magazynu.bin")
 
 # klucz wczytany raz, zeby nie czytac pliku przy kazdym kawalku
 klucz = {"bajty": None, "plik": None}
@@ -128,6 +135,79 @@ def odszyfruj_strumien(wejscie, wyjscie):
                 raise BladSzyfrowania("Za ostatnim kawałkiem pliku są dodatkowe dane.")
             return
         numer += 1
+
+
+# odczyt dowolnego fragmentu zaszyfrowanego pliku bez odszyfrowywania calosci (i bez jawnej kopii na dysku)
+# kazdy kawalek oprocz ostatniego ma ten sam rozmiar, wiec wiadomo, gdzie w pliku lezy kawalek numer N
+# plik otwieramy tylko na czas czytania jednego kawalka, zeby ogladany film dalo sie usunac (retencja)
+class CzytnikZaszyfrowanego:
+    def __init__(self, sciezka):
+        self.aes = AESGCM(wez_klucz())
+        self.sciezka = Path(sciezka)
+        with open(self.sciezka, "rb") as plik:
+            if plik.read(len(MAGIA)) != MAGIA:
+                raise BladSzyfrowania("Plik nie jest zaszyfrowanym plikiem magazynu.")
+            pelne, reszta = divmod(os.fstat(plik.fileno()).st_size - len(MAGIA), ROZMIAR_REKORDU)
+        narzut = ROZMIAR_REKORDU - ROZMIAR_KAWALKA
+        if reszta == 0 and pelne > 0:
+            # dlugosc pliku to rowna liczba MB: ostatni kawalek tez jest pelny
+            self.kawalki = pelne
+            self.rozmiar = pelne * ROZMIAR_KAWALKA
+        elif reszta >= narzut:
+            self.kawalki = pelne + 1
+            self.rozmiar = pelne * ROZMIAR_KAWALKA + reszta - narzut
+        else:
+            raise BladSzyfrowania("Zaszyfrowany plik jest ucięty.")
+        # ostatnio odszyfrowany kawalek (czytanie po kolei trafia w niego wiele razy)
+        self.numer = None
+        self.dane = b""
+
+    def kawalek(self, numer):
+        if numer == self.numer:
+            return self.dane
+        ostatni = numer == self.kawalki - 1
+        with open(self.sciezka, "rb") as plik:
+            plik.seek(len(MAGIA) + numer * ROZMIAR_REKORDU)
+            naglowek = plik.read(4)
+            if len(naglowek) != 4:
+                raise BladSzyfrowania("Zaszyfrowany plik jest ucięty.")
+            dlugosc = struct.unpack(">I", naglowek)[0]
+            if not ostatni and dlugosc != ROZMIAR_KAWALKA + DLUGOSC_ZNACZNIKA:
+                raise BladSzyfrowania("Plik został zmieniony albo zaszyfrowano go innym kluczem.")
+            nonce = plik.read(DLUGOSC_NONCE)
+            szyfrogram = plik.read(dlugosc)
+        if len(nonce) != DLUGOSC_NONCE or len(szyfrogram) != dlugosc:
+            raise BladSzyfrowania("Zaszyfrowany plik jest ucięty.")
+        try:
+            # znacznik "ostatni" liczymy z dlugosci pliku, wiec uciety plik nie przejdzie
+            dane = self.aes.decrypt(nonce, szyfrogram, dane_kawalka(numer, ostatni))
+        except InvalidTag:
+            raise BladSzyfrowania("Plik został zmieniony albo zaszyfrowano go innym kluczem.")
+        self.numer, self.dane = numer, dane
+        return dane
+
+    # jawne bajty od pozycji poczatek (najwyzej tyle, ile zostalo do konca pliku)
+    def czytaj(self, poczatek, dlugosc):
+        koniec = min(poczatek + dlugosc, self.rozmiar)
+        czesci = []
+        while poczatek < koniec:
+            numer, przesuniecie = divmod(poczatek, ROZMIAR_KAWALKA)
+            czesc = self.kawalek(numer)[przesuniecie:przesuniecie + koniec - poczatek]
+            if not czesc:
+                raise BladSzyfrowania("Zaszyfrowany plik jest ucięty.")
+            czesci.append(czesc)
+            poczatek += len(czesc)
+        return b"".join(czesci)
+
+
+# cala zawartosc pliku w pamieci (male pliki, np. zdjecie reportera), niezaszyfrowany plik czytamy wprost
+def wczytaj_bajty(sciezka):
+    bajty = Path(sciezka).read_bytes()
+    if not bajty.startswith(MAGIA):
+        return bajty
+    wynik = io.BytesIO()
+    odszyfruj_strumien(io.BytesIO(bajty), wynik)
+    return wynik.getvalue()
 
 
 # szyfrowanie pliku z dysku do nowego pliku
