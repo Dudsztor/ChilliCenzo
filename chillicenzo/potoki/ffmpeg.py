@@ -594,6 +594,8 @@ def przygotuj_dzwiek(sciezka_filmu, sciezka_dzwieku, filtr_dzwieku=None):
 # dzwiek do AAC, zeby na pewno dalo sie go odtworzyc
 # -hwaccel auto = dekodowanie na karcie, jak sie da (film 1080p H.265: 5 s zamiast 9 s na 41 s filmu)
 # na procesorze "ultrafast", bo to tylko podglad (plik wiekszy, ale ok. 2 razy szybciej niz "veryfast")
+# sciezka_podgladu=None = podglad idzie na wyjscie ffmpeg (fragmentowany MP4, bo rury nie da sie przewijac),
+# zeby program mogl go zaszyfrowac od razu, bez jawnego pliku na dysku
 def polecenie_podgladu(sciezka_filmu, sciezka_podgladu, szerokosc, wysokosc):
     if max(szerokosc, wysokosc) <= MAKS_BOK_KARTY and czy_nvenc():
         koder = opcje_kodera(szerokosc, wysokosc)
@@ -602,7 +604,9 @@ def polecenie_podgladu(sciezka_filmu, sciezka_podgladu, szerokosc, wysokosc):
     return (["ffmpeg", "-y", "-v", "error", "-hwaccel", "auto", "-i", str(sciezka_filmu),
              "-map", "0:v:0", "-map", "0:a:0?"]
             + koder
-            + ["-pix_fmt", "yuv420p", "-c:a", "aac", str(sciezka_podgladu)])
+            + ["-pix_fmt", "yuv420p", "-c:a", "aac"]
+            + ([str(sciezka_podgladu)] if sciezka_podgladu is not None else
+               ["-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"]))
 
 
 # uruchomienie ffmpeg i czekanie na koniec, blad z opisem z ffmpeg

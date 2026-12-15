@@ -30,6 +30,16 @@ log = logging.getLogger("pracownik")
 
 # na zywo dzwiek wychodzi do muxera kawalkami po tyle sekund (patrz TempoWyjscia)
 KAWALEK_WYJSCIA_S = 0.05
+# na zywo muxer trzyma obraz, az dostanie dzwiek z tej samej chwili, wiec brak dzwieku zatrzymywal caly strumien
+# (serwer RTSP po 10 s bez danych rozlaczal nadawanie); gdy obraz czeka na dzwiek dluzej niz tyle sekund,
+# w to miejsce idzie cisza, a spozniony dzwiek z tej chwili przepada
+# - zrodlo nie przyslalo jeszcze dzwieku z tej chwili (dzwiek przychodzi kawalkami po 1 s, stad zapas)
+CISZA_BEZ_DZWIEKU_S = 3.0
+# - dzwiek przyszedl, ale analiza mowy jeszcze go nie oddala (musi byc ponizej readTimeout serwera RTSP)
+CISZA_BEZ_ANALIZY_S = 7.0
+# gotowy dzwiek tez nie trzyma obrazu dluzej niz tyle (opoznienie dzwieku roslo po kazdym spoznieniu
+# i samo potrafilo zatrzymac strumien); mniej niz CISZA_BEZ_ANALIZY_S, zeby gotowy dzwiek zdazyl przed cisza
+MAKS_CZEKANIE_OBRAZU_S = 6.0
 
 # na ile kratek dzielimy krotszy bok twarzy (tak jak twarze.KRATKI_TWARZY)
 KRATKI_TWARZY = 8
@@ -161,7 +171,7 @@ class Twarze:
 
         self.fps = argumenty.fps
         self.strumien = uuid.uuid4().hex
-        self.rozmazane_tory = set()
+        self.odkryte_klatki = 0  # z ilu czekajacych klatek zdjeto ramki rozpoznanego reportera
         self.rozmiar = (szerokosc, wysokosc)
         # ruch kamery, zeby ramki twarzy szly za obrazem miedzy wykryciami
         self.ruch = tekst.RuchKamery()
@@ -208,8 +218,10 @@ class Twarze:
                                                apply_blur=False, przesuniecie=(dx, dy), rozmiar=self.rozmiar,
                                                skala=skala, wycinek=wycinek):
             if not twarz["censor"]:
+                # reporter rozpoznany dopiero teraz: odslaniamy go tez na klatkach, ktore jeszcze czekaja
+                if twarz.get("is_target"):
+                    self.odkryte_klatki += self.wstecz.odkryj(twarz["track_id"])
                 continue
-            self.rozmazane_tory.add(twarz["track_id"])
             ramki.append((twarz["track_id"], tuple(twarz["bbox"])))
         czas = int((time.perf_counter() - start) * 1e6)
         return self.wyniki(self.wstecz.dodaj(nr, miejsce, ramki, (dx, dy)), czas)
@@ -228,7 +240,12 @@ class Twarze:
 
     def dokoncz(self):
         self.silnik.reset_stream(self.strumien)
-        return self.wyniki(self.wstecz.zakoncz()), len(self.rozmazane_tory)
+        reszta = self.wstecz.zakoncz()
+        if self.odkryte_klatki:
+            log.info("Twarze: reporter odsloniety wstecz na %d klatkach (rozpoznany po pierwszym wykryciu)",
+                     self.odkryte_klatki)
+        # liczymy tylko twarze, ktorych ramki naprawde poszly do rozmycia (bez reportera odslonietego wstecz)
+        return self.wyniki(reszta), len(self.wstecz.oddane_tory)
 
 
 # ---------- tekst ----------
@@ -322,6 +339,8 @@ def _utworz_rure_wyjsciowa(sciezka):
 class TempoWyjscia:
     # o ile wiecej niz spoznienie podnosimy opoznienie, jak blok byl gotowy za pozno
     MARGINES_S = 0.5
+    # jak dlugo pamietamy, kiedy obraz doszedl do danej chwili (dluzej niz najdluzsze czekanie na dzwiek)
+    PAMIEC_OBRAZU_S = 60.0
 
     def __init__(self, opoznienie_s, zegar=time.perf_counter, spij=time.sleep):
         self.opoznienie_s = opoznienie_s
@@ -329,6 +348,9 @@ class TempoWyjscia:
         self.spij = spij
         self.kotwica = None
         self.zwiekszenia = 0
+        # (chwila strumienia, kiedy obraz do niej doszedl); pisze watek wiadomosci, czyta watek wyjscia
+        self.historia_obrazu = deque()
+        self.blokada_obrazu = threading.Lock()
 
     # probki do chwili t strumienia wlasnie przyszly od producenta (w czasie rzeczywistym)
     def przyszlo(self, t):
@@ -348,12 +370,49 @@ class TempoWyjscia:
                         self.opoznienie_s)
 
     # czeka, az przyjdzie pora na probke z chwili t
-    def czekaj(self, t):
+    # maks_czekanie_obrazu_s = obraz z tej chwili nie czeka na dzwiek dluzej niz tyle: jak opoznienie uroslo
+    # ponad to, skracamy je (dzwiek jest juz gotowy, wiec nie ma na co czekac)
+    def czekaj(self, t, maks_czekanie_obrazu_s=None):
         if self.kotwica is None:
             return
-        reszta = self.kotwica + t + self.opoznienie_s - self.zegar()
+        pora = self.kotwica + t + self.opoznienie_s
+        if maks_czekanie_obrazu_s is not None:
+            kiedy = self.kiedy_obraz(t)
+            if kiedy is not None and kiedy + maks_czekanie_obrazu_s < pora:
+                self.opoznienie_s -= pora - (kiedy + maks_czekanie_obrazu_s)
+                pora = kiedy + maks_czekanie_obrazu_s
+        reszta = pora - self.zegar()
         if reszta > 0:
             self.spij(reszta)
+
+    # obraz do chwili t strumienia poszedl juz do kodera
+    def obraz(self, t):
+        teraz = self.zegar()
+        with self.blokada_obrazu:
+            if not self.historia_obrazu or t > self.historia_obrazu[-1][0]:
+                self.historia_obrazu.append((t, teraz))
+            while len(self.historia_obrazu) > 2 and self.historia_obrazu[1][1] <= teraz - self.PAMIEC_OBRAZU_S:
+                self.historia_obrazu.popleft()
+
+    # kiedy obraz doszedl do chwili t strumienia (None = jeszcze nie doszedl)
+    def kiedy_obraz(self, t):
+        with self.blokada_obrazu:
+            for chwila, kiedy in self.historia_obrazu:
+                if chwila >= t:
+                    return kiedy
+        return None
+
+    # do ktorej chwili strumienia obraz czeka na dzwiek juz co najmniej czekanie_s
+    # (0 = nigdzie; jak obraz stoi razem ze zrodlem, ta chwila tez stoi, wiec ciszy nie przybywa)
+    def obraz_czeka_do(self, czekanie_s):
+        granica = self.zegar() - czekanie_s
+        wynik = 0.0
+        with self.blokada_obrazu:
+            for t, kiedy in self.historia_obrazu:
+                if kiedy > granica:
+                    break
+                wynik = t
+        return wynik
 
 
 class Mowa:
@@ -371,6 +430,10 @@ class Mowa:
         self.opoznienie_s = max(0.0, float(argumenty.opoznienie_s))
         self.rura_wyj_sciezka = argumenty.rura_audio_wyj
         self.lacznie_probek = 0
+        self.fps = float(getattr(argumenty, "fps", 0) or 0)
+        # ile ciszy poszlo zamiast dzwieku i ile spoznionego dzwieku przez to przepadlo (tylko na zywo)
+        self.cisza_s = 0.0
+        self.pominiete_s = 0.0
         # na zywo: rowne tempo wyjscia (TempoWyjscia); poczatkowe opoznienie = najdluzsze czekanie na analize:
         # blok 1 s + kawalek + zakladka (analiza konczy sie zakladke przed koncem kawalka) + czas liczenia
         self.tempo = None
@@ -469,6 +532,22 @@ class Mowa:
                     self.cond_wyj.notify_all()
         return [w.wiadomosc(w.WIAD_ZROBIONE, self.rola, miejsce, nr)]
 
+    # broker podaje, ile klatek poszlo juz do kodera (na zywo: dokad obraz czeka na dzwiek)
+    def obraz(self, klatki):
+        if self.tempo is None or self.fps <= 0:
+            return
+        with self.cond_wyj:
+            self.tempo.obraz(klatki / self.fps)
+            self.cond_wyj.notify_all()
+
+    # ile probek ciszy trzeba teraz wyslac, zeby obraz nie czekal na dzwiek (poz = ile probek juz poszlo)
+    # wolane z blokada
+    def _ile_ciszy(self, poz):
+        do_s = self.tempo.obraz_czeka_do(CISZA_BEZ_ANALIZY_S)
+        if poz >= self.lacznie_probek:
+            do_s = max(do_s, self.tempo.obraz_czeka_do(CISZA_BEZ_DZWIEKU_S))
+        return max(0, min(int(do_s * self.glos.CZESTOTLIWOSC) - poz, self.glos.CZESTOTLIWOSC))
+
     # watek AI: sklada kawalki po chunk_s (domyslnie 3 s) i analizuje rownolegle z wideo
     def _petla_ai(self):
         bufor = np.empty(0, dtype=np.float32)
@@ -555,21 +634,53 @@ class Mowa:
             fd = msvcrt.open_osfhandle(self._uchwyt_rury, 0)
             self._uchwyt_rury = None
             plik = os.fdopen(fd, "wb")
+            czestotliwosc = self.glos.CZESTOTLIWOSC
+            # ile probek poszlo juz do rury (dzwiek i cisza razem) = chwila strumienia, do ktorej doszlismy
+            poz = 0
+            w_ciszy = False
 
             while True:
+                cisza = 0
                 with self.cond_wyj:
                     while not self.anulowano and self.blad is None:
+                        # dzwiek z chwil, w ktore poszla juz cisza, przepada
+                        while self.bufor_wyj and round(self.bufor_wyj[0][1] * czestotliwosc) <= poz:
+                            t0, t1, _ = self.bufor_wyj.popleft()
+                            self.pominiete_s += t1 - t0
                         if self.bufor_wyj:
                             t0, t1, _ = self.bufor_wyj[0]
                             if t1 <= self.przeanalizowane_do_s or self.ai_zakonczone:
                                 break
                         elif self.wyjscie_koniec:
                             return
-                        self.cond_wyj.wait(timeout=0.1)
+                        if self.tempo is not None and not self.ai_zakonczone:
+                            cisza = self._ile_ciszy(poz)
+                            if cisza > 0:
+                                break
+                        self.cond_wyj.wait(timeout=0.05)
 
                     if self.anulowano or self.blad is not None:
                         return
-                    t0, t1, blok = self.bufor_wyj.popleft()
+                    if cisza > 0:
+                        t0 = t1 = blok = None
+                    else:
+                        t0, t1, blok = self.bufor_wyj.popleft()
+
+                if cisza > 0:
+                    if not w_ciszy:
+                        w_ciszy = True
+                        log.warning("Mowa: dzwiek nie nadaza za obrazem (od %.1f s strumienia), wysylamy cisze",
+                                    poz / czestotliwosc)
+                    plik.write(np.zeros(cisza, dtype=np.float32).tobytes())
+                    plik.flush()
+                    poz += cisza
+                    self.cisza_s += cisza / czestotliwosc
+                    continue
+                if w_ciszy:
+                    w_ciszy = False
+                    log.info("Mowa: dzwiek wrocil (od %.1f s strumienia)", poz / czestotliwosc)
+
+                with self.cond_wyj:
                     # po koncu analizy (koniec strumienia albo Stop) reszte oddajemy od razu
                     tempo = self.tempo if not self.ai_zakonczone else None
                     lokalne = [
@@ -586,9 +697,16 @@ class Mowa:
                 ocenzurowany = AudioCensorEngine.mute_pcm(
                     blok, lokalne, sample_rate=self.glos.CZESTOTLIWOSC, mode="beep"
                 )
+                # poczatek bloku, w ktory poszla juz cisza, pomijamy (reszta zostaje na swoim miejscu)
+                za_duzo = poz - round(t0 * czestotliwosc)
+                if za_duzo > 0:
+                    ocenzurowany = ocenzurowany[za_duzo:]
+                    t0 += za_duzo / czestotliwosc
+                    self.pominiete_s += za_duzo / czestotliwosc
                 if tempo is None:
                     plik.write(ocenzurowany.tobytes())
                     plik.flush()
+                    poz += len(ocenzurowany)
                     continue
                 # na zywo: po KAWALEK_WYJSCIA_S, kazdy o swojej porze
                 tempo.gotowy(t0)
@@ -596,9 +714,11 @@ class Mowa:
                 for poczatek in range(0, len(ocenzurowany), krok):
                     if self.anulowano:
                         return
-                    tempo.czekaj(t0 + poczatek / self.glos.CZESTOTLIWOSC)
-                    plik.write(ocenzurowany[poczatek:poczatek + krok].tobytes())
+                    tempo.czekaj(t0 + poczatek / self.glos.CZESTOTLIWOSC, MAKS_CZEKANIE_OBRAZU_S)
+                    kawalek = ocenzurowany[poczatek:poczatek + krok]
+                    plik.write(kawalek.tobytes())
                     plik.flush()
+                    poz += len(kawalek)
         except Exception as blad:
             if not self.anulowano:
                 self._ustaw_blad(blad)
@@ -637,6 +757,9 @@ class Mowa:
         if self.tempo is not None:
             log.info("Mowa: dzwiek na zywo z opoznieniem %.1f s (podnoszone %d razy)",
                      self.tempo.opoznienie_s, self.tempo.zwiekszenia)
+            if self.cisza_s > 0:
+                log.warning("Mowa: %.1f s ciszy zamiast dzwieku, ktory nie nadazyl za obrazem "
+                            "(przepadlo %.1f s spoznionego dzwieku)", self.cisza_s, self.pominiete_s)
 
         if self.plik_wyniku:
             with open(self.plik_wyniku, "w", encoding="utf-8") as plik:
@@ -706,6 +829,9 @@ def main():
             if wiad.rodzaj == w.WIAD_PRZETWORZ:
                 for odp in proces.przetworz(polaczenie, wiad.miejsce, wiad.nr):
                     polaczenie.wyslij(odp)
+            elif wiad.rodzaj == w.WIAD_OBRAZ:
+                if hasattr(proces, "obraz"):
+                    proces.obraz(wiad.nr)
             elif wiad.rodzaj == w.WIAD_DOKONCZ:
                 odpowiedzi, statystyka = proces.dokoncz()
                 for odp in odpowiedzi:

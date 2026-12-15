@@ -525,6 +525,8 @@ int main(int argc, char **argv) {
     ULONGLONG ostatnia_wiadomosc = start_ms;
     ULONGLONG ostatni_postep = start_ms;
     ULONGLONG ostatnie_opoznienie = start_ms;
+    ULONGLONG ostatni_obraz = start_ms;
+    uint64_t wyslany_obraz = 0;
     ULONGLONG start_strumienia = 0;
     uint64_t pokazany_postep = (uint64_t)-1;
 
@@ -587,6 +589,21 @@ int main(int argc, char **argv) {
             pokazany_postep = g_zapisane;
             printf("POSTEP %llu\n", (unsigned long long)g_zapisane);
             fflush(stdout);
+        }
+
+        // proces mowy wie, dokad doszedl obraz: na zywo dopisuje cisze, gdy dzwiek za nim nie nadaza
+        // (muxer trzyma obraz, az dostanie dzwiek z tej samej chwili)
+        if (g_start && g_audio && !g_dokoncz_audio_wyslane && teraz - ostatni_obraz >= 100 &&
+            g_zapisane != wyslany_obraz) {
+            Proces *mowa = proces_roli(ROLA_AUDIO, 0);
+            if (mowa) {
+                Wiadomosc w = {0};
+                w.rodzaj = WIAD_OBRAZ;
+                w.nr = g_zapisane;
+                wyslij_do(mowa, &w);
+            }
+            ostatni_obraz = teraz;
+            wyslany_obraz = g_zapisane;
         }
 
         if (teraz - ostatnie_opoznienie >= 1000) {
