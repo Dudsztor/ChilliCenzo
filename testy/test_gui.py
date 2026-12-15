@@ -82,6 +82,7 @@ def test_archiwum(app, monkeypatch):
     assert archiwum.tabela.rowCount() == 2
     assert archiwum.tabela.item(0, 0).text() == "a.mp4"
     assert archiwum.tabela.item(0, 2).text() == "1:05"
+    assert not hasattr(archiwum, "tabela_strumieni")  # historia strumieni jest tylko w zakladce "Na zywo"
     assert not hasattr(ZakladkaDoAkceptacji(Uzytkownik("1", "admin", ROLA_ADMIN)), "pole_oryginal")
 
 
@@ -130,14 +131,43 @@ def test_zakladka_statystyki(app, monkeypatch):
     from chillicenzo.gui.zakladka_statystyki import ZakladkaStatystyki
     filmy = [{"nazwa": "a.mp4", "plik": "1.mp4", "status": "ZAAKCEPTOWANY", "wynik": "w.mp4", "dlugosc": 60,
               "czas_przetwarzania_dokladny": 30.0, "usuniete_slowa": 7, "klatki": 1800,
-              "rozmiar": 10 * 1024 * 1024, "rozmiar_wyniku": 5 * 1024 * 1024}]
+              "rozmiar": 10 * 1024 * 1024, "rozmiar_wyniku": 5 * 1024 * 1024},
+             {"nazwa": "b.mp4", "plik": "2.mp4", "status": "DO_AKCEPTACJI", "wynik": "w2.mp4", "dlugosc": 30,
+              "czas_przetwarzania_dokladny": 30.0, "usuniete_slowa": 2, "klatki": 900,
+              "rozmiar": 20 * 1024 * 1024, "rozmiar_wyniku": 5 * 1024 * 1024},
+             {"nazwa": "c.mp4", "plik": "3.mp4", "status": "OCZEKUJE", "dlugosc": 10}]
     monkeypatch.setattr(magazyn, "wczytaj_liste", lambda: filmy)
     zakladka = ZakladkaStatystyki()
+    # na poczatku statystyki globalne: wszystkie filmy razem
+    assert zakladka.pole_film.count() == 3  # wszystkie + dwa przetworzone (c.mp4 nie ma wyniku)
+    assert zakladka.wybrany_film() is None
+    assert zakladka.napisy["usuniete_slowa"].text() == "9"
+    assert zakladka.napisy["szybkosc"].text() == "1.50×"
+    assert zakladka.napisy["filmy"].text() == "3"
+    assert zakladka.napisy["bajty_wejscia"].text() == "30.0 MB"
+    assert zakladka.tabela.rowCount() == 2
+    assert not zakladka.napisy["filmy"].isHidden() and zakladka.napisy["status"].isHidden()
+
+    # jeden film: tylko jego liczby, wiersze globalne znikaja, pojawia sie status
+    zakladka.pole_film.setCurrentIndex(1)
+    assert zakladka.wybrany_film()["nazwa"] == "a.mp4"
     assert zakladka.napisy["usuniete_slowa"].text() == "7"
     assert zakladka.napisy["szybkosc"].text() == "2.00×"
     assert zakladka.napisy["klatki_na_sekunde"].text() == "60.0 kl/s"
     assert zakladka.napisy["bajty_wejscia"].text() == "10.0 MB"
-    assert zakladka.tabela.rowCount() == 1
+    assert zakladka.napisy["status"].text() == "ZAAKCEPTOWANY"
+    assert zakladka.napisy["filmy"].isHidden() and not zakladka.napisy["status"].isHidden()
+    assert zakladka.tabela.rowCount() == 2  # tabela dalej pokazuje wszystkie przetworzone
+
+    # odswiezenie (np. powrot na zakladke) zostawia wybor, a po zniknieciu filmu wraca do globalnych
+    zakladka.pole_film.setCurrentIndex(2)
+    zakladka.odswiez()
+    assert zakladka.wybrany_film()["nazwa"] == "b.mp4"
+    assert zakladka.napisy["usuniete_slowa"].text() == "2"
+    del filmy[1]
+    zakladka.odswiez()
+    assert zakladka.wybrany_film() is None
+    assert zakladka.napisy["usuniete_slowa"].text() == "7"
 
 
 # retencja w formularzu: jednostki i granice
@@ -276,6 +306,83 @@ def test_blad_w_watku(app, monkeypatch):
     assert bledy == ["Film jest dłuższy niż 30 minut."]
 
 
+# "Reporterzy": kazde wybranie dopisuje zdjecia (moga byc z roznych folderow), zle zdjecia sa pomijane,
+# a "Usun zdjecia" czysci wybor bez restartu aplikacji
+def test_reporterzy_zdjecia(app, monkeypatch):
+    from chillicenzo.gui import zakladka_reporterzy
+    from chillicenzo.kontrakty import MAKS_ZDJEC_REPORTERA
+
+    def sprawdz(plik):
+        if "zle" in plik:
+            raise magazyn.BladMagazynu(f"Na zdjęciu {plik} nie wykryto twarzy.")
+
+    ostrzezenia = []
+    monkeypatch.setattr(reporterzy, "wczytaj_reporterow", lambda: [])
+    monkeypatch.setattr(reporterzy, "sprawdz_zdjecie", sprawdz)
+    monkeypatch.setattr(zakladka_reporterzy.QMessageBox, "warning", lambda *a: ostrzezenia.append(a[2]))
+    zakladka = zakladka_reporterzy.ZakladkaReporterzy()
+    assert not zakladka.przycisk_usun_zdjecia.isEnabled()
+
+    zakladka.dodaj_zdjecia(["a/anna1.png", "a/zle.png"])
+    assert zakladka.pliki == ["a/anna1.png"]
+    assert "nie wykryto twarzy" in ostrzezenia[-1]
+    # drugie wybranie dopisuje (inny folder), to samo zdjecie nie wchodzi dwa razy
+    zakladka.dodaj_zdjecia(["b/anna2.png", "a/anna1.png"])
+    assert zakladka.pliki == ["a/anna1.png", "b/anna2.png"]
+    assert zakladka.napis_plikow.text().startswith(f"2 z {MAKS_ZDJEC_REPORTERA}: anna1.png, anna2.png")
+    assert zakladka.przycisk_usun_zdjecia.isEnabled()
+    # ponad limit nie da sie dodac
+    zakladka.dodaj_zdjecia([f"c/{i}.png" for i in range(20)])
+    assert len(zakladka.pliki) == MAKS_ZDJEC_REPORTERA
+    assert "najwyżej" in ostrzezenia[-1]
+
+    zakladka.usun_zdjecia()
+    assert zakladka.pliki == [] and zakladka.napis_plikow.text() == "brak"
+    assert not zakladka.przycisk_usun_zdjecia.isEnabled()
+    zakladka.dodaj_zdjecia(["d/nowe.png"])
+    assert zakladka.pliki == ["d/nowe.png"]
+
+
+# po Starcie nie da sie zmienic reportera, formatu ani rozdzielczosci (do konca przetwarzania)
+def test_nowe_zadanie_blokada_po_starcie(app, monkeypatch):
+    from chillicenzo.gui import zakladka_nowe_zadanie
+
+    class Sygnal:
+        def connect(self, funkcja):
+            pass
+
+    class WatekAtrapa:
+        postep = blad = gotowe = finished = Sygnal()
+
+        def __init__(self, *argumenty):
+            pass
+
+        def start(self):
+            pass
+
+        def isRunning(self):
+            return True
+
+    film = {"nazwa": "a.mp4", "plik": "a.mp4", "status": "OCZEKUJE", "dodano": "dzis", "dlugosc": 5,
+            "rozdzielczosc": "320x240", "kodek": "H.264"}
+    monkeypatch.setattr(magazyn, "wczytaj_liste", lambda: [film])
+    monkeypatch.setattr(reporterzy, "wczytaj_reporterow", lambda: [])
+    monkeypatch.setattr(zakladka_nowe_zadanie, "WatekZadania", WatekAtrapa)
+    zakladka = zakladka_nowe_zadanie.ZakladkaNoweZadanie()
+    pola = [zakladka.pole_reporter, zakladka.pole_format, zakladka.pole_rozdzielczosc,
+            zakladka.pole_film, zakladka.przycisk_mp3, zakladka.przycisk_bez_mp3,
+            zakladka.pole_twarze, zakladka.pole_tekst, zakladka.pole_glos, zakladka.pole_poltony]
+    assert all(pole.isEnabled() for pole in pola)
+
+    zakladka.start()
+    assert not any(pole.isEnabled() for pole in pola)
+    assert not zakladka.przycisk_start.isEnabled()
+
+    zakladka.koniec_watku()
+    assert all(pole.isEnabled() for pole in pola)
+    assert zakladka.przycisk_start.isEnabled()
+
+
 # ---------- nowe zadanie ----------
 
 # w "Nowe zadanie" mozna wybrac wgrany film i reportera z listy, nie ma probki glosu
@@ -321,20 +428,49 @@ def test_podglad_h265(app, tmp_path, monkeypatch):
     from chillicenzo.potoki.ffmpeg import odczytaj_film
     folder = tmp_path / "magazyn"
     film = magazyn.wgraj_film(zrob_film(tmp_path / "h265.mp4", kodek="libx265"), folder)
-    oryginalna = magazyn.odszyfruj_kopie
-    monkeypatch.setattr(magazyn, "odszyfruj_kopie", lambda nazwa: oryginalna(nazwa, folder))
+    from chillicenzo.dane import serwer_plikow, szyfrowanie
 
-    watek = odtwarzacz.WatekPodgladu(1, film["plik"])
+    watek = odtwarzacz.WatekPodgladu(1, film["plik"], folder)
     gotowe = []
     bledy = []
-    watek.gotowe.connect(lambda nr, sciezka: gotowe.append(sciezka))
+    watek.gotowe.connect(lambda *wynik: gotowe.append(wynik))
     watek.blad.connect(lambda nr, tekst: bledy.append(tekst))
     watek.run()  # wprost, bez osobnego watku
 
     assert bledy == []
-    assert odczytaj_film(gotowe[0])["kodek"] == "h264"
-    # zostaje tylko kopia do podgladu, odszyfrowany oryginal H.265 jest juz usuniety
-    assert [p.name for p in (folder / magazyn.FOLDER_TYMCZASOWY).iterdir()] == [os.path.basename(gotowe[0])]
+    nr, adres, podglad, dlugosc_ms = gotowe[0]
+    # podglad H.264 gramy z lokalnego adresu, dlugosc znamy z ffprobe (Qt jej nie podaje dla takiego pliku)
+    assert adres.startswith("http://127.0.0.1:")
+    assert odczytaj_film(adres)["kodek"] == "h264"
+    assert 500 < dlugosc_ms < 3000
+    # na dysku jest tylko zaszyfrowany podglad, jawnego oryginalu H.265 ani jawnego podgladu nie bylo
+    assert [p.name for p in (folder / magazyn.FOLDER_TYMCZASOWY).iterdir()] == [os.path.basename(podglad)]
+    assert szyfrowanie.czy_zaszyfrowany(podglad)
+
+    # odtwarzacz po zatrzymaniu cofa adres i usuwa podglad
+    gracz = odtwarzacz.Odtwarzacz()
+    gracz.film_gotowy(gracz.nr, adres, podglad, dlugosc_ms)
+    assert gracz.suwak.maximum() == dlugosc_ms
+    gracz.zatrzymaj()
+    assert not os.path.exists(podglad)
+    assert serwer_plikow.pliki == {}
+
+
+# film H.264 gramy prosto z magazynu: lokalny adres, zadnego pliku na dysku
+@pytest.mark.skipif(not jest_ffmpeg, reason="brak FFmpeg w PATH")
+def test_podglad_h264_bez_kopii(app, tmp_path):
+    from chillicenzo.gui import odtwarzacz
+    folder = tmp_path / "magazyn"
+    film = magazyn.wgraj_film(zrob_film(tmp_path / "h264.mp4"), folder)
+    watek = odtwarzacz.WatekPodgladu(1, film["plik"], folder)
+    gotowe = []
+    watek.gotowe.connect(lambda *wynik: gotowe.append(wynik))
+    watek.run()
+
+    nr, adres, podglad, dlugosc_ms = gotowe[0]
+    assert adres.startswith("http://127.0.0.1:") and podglad == ""
+    assert not (folder / magazyn.FOLDER_TYMCZASOWY).exists()
+    magazyn.cofnij(adres)
 
 
 # ---------- na zywo ----------
@@ -368,7 +504,8 @@ def test_zakladka_na_zywo(app, monkeypatch):
     assert zakladka.tabela.item(0, 1).text() == "zakończony"
     assert zakladka.tabela.item(0, 4).text() == "0:01:15"
     assert zakladka.tabela.item(0, 5).text() == "11.2 s (blisko limitu)"
-    assert zakladka.tabela.item(0, 6).text() == "zatrzymany"
+    assert zakladka.tabela.item(0, 6).text() == "usunięty"  # pliku wyniku nie ma juz w magazynie
+    assert zakladka.tabela.item(0, 7).text() == "zatrzymany"
     # zly adres: komunikat przy polu, strumien nie startuje
     zakladka.pole_adresu.setText("http://kamera")
     monkeypatch.setattr("chillicenzo.gui.zakladka_na_zywo.QMessageBox.warning", lambda *a: None)

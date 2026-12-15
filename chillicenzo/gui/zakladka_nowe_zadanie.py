@@ -78,19 +78,19 @@ class ZakladkaNoweZadanie(QWidget):
         self.pole_mp3.setReadOnly(True)
         self.pole_mp3.setPlaceholderText("brak – dźwięk z filmu")
         self.pole_mp3.setAccessibleName("Osobny dźwięk MP3")
-        przycisk_mp3 = QPushButton("Wybierz MP3…")
-        przycisk_mp3.setAccessibleName("Wybierz plik MP3 z dysku")
-        przycisk_mp3.clicked.connect(self.wybierz_mp3)
-        przycisk_bez_mp3 = QPushButton("&Bez MP3")
-        przycisk_bez_mp3.setAccessibleName("Dźwięk z filmu, bez osobnego MP3")
-        przycisk_bez_mp3.clicked.connect(self.bez_mp3)
+        self.przycisk_mp3 = QPushButton("Wybierz MP3…")
+        self.przycisk_mp3.setAccessibleName("Wybierz plik MP3 z dysku")
+        self.przycisk_mp3.clicked.connect(self.wybierz_mp3)
+        self.przycisk_bez_mp3 = QPushButton("&Bez MP3")
+        self.przycisk_bez_mp3.setAccessibleName("Dźwięk z filmu, bez osobnego MP3")
+        self.przycisk_bez_mp3.clicked.connect(self.bez_mp3)
         wiersz_mp3 = QHBoxLayout()
         wiersz_mp3.addWidget(QLabel("Dźwięk &MP3:"))
         wiersz_mp3.addWidget(self.pole_mp3, 1)
-        wiersz_mp3.addWidget(przycisk_mp3)
-        wiersz_mp3.addWidget(przycisk_bez_mp3)
+        wiersz_mp3.addWidget(self.przycisk_mp3)
+        wiersz_mp3.addWidget(self.przycisk_bez_mp3)
         # skrot Alt+M przenosi do przycisku wyboru MP3
-        wiersz_mp3.itemAt(0).widget().setBuddy(przycisk_mp3)
+        wiersz_mp3.itemAt(0).widget().setBuddy(self.przycisk_mp3)
 
         uklad_zrodla = QVBoxLayout()
         uklad_zrodla.addLayout(wiersz_listy)
@@ -141,6 +141,12 @@ class ZakladkaNoweZadanie(QWidget):
         for nazwa, _ in ROZDZIELCZOSCI:
             self.pole_rozdzielczosc.addItem(nazwa)
         self.pole_rozdzielczosc.setAccessibleName("Rozdzielczość wyniku")
+        # tych pol nie mozna zmieniac po nacisnieciu Start (do konca przetwarzania)
+        self.pola_zablokowane_w_trakcie = [
+            self.pole_film, self.przycisk_mp3, self.przycisk_bez_mp3,
+            self.pole_twarze, self.pole_tekst, self.pole_glos, self.pole_poltony,
+            self.pole_reporter, self.pole_format, self.pole_rozdzielczosc,
+        ]
 
         # --- przyciski i postep ---
         self.przycisk_anuluj = QPushButton("&Anuluj")
@@ -269,9 +275,12 @@ class ZakladkaNoweZadanie(QWidget):
             self.pole_twarze.setFocus()
             return
 
-        # na czas przetwarzania blokujemy przyciski
+        # na czas przetwarzania blokujemy caly formularz: zadanie idzie z ustawieniami z chwili Startu,
+        # wiec zmiana filmu, MP3, opcji, reportera, formatu albo rozdzielczosci w trakcie niczego by nie zmienila
         self.przycisk_start.setEnabled(False)
         self.przycisk_anuluj.setEnabled(False)
+        for pole in self.pola_zablokowane_w_trakcie:
+            pole.setEnabled(False)
         self.pasek.setValue(0)
         self.pasek.show()
         self.napis_stanu.setText("Przygotowanie filmu…")
@@ -316,5 +325,9 @@ class ZakladkaNoweZadanie(QWidget):
         self.pasek.hide()
         self.przycisk_start.setEnabled(True)
         self.przycisk_anuluj.setEnabled(True)
+        for pole in self.pola_zablokowane_w_trakcie:
+            pole.setEnabled(True)
+        # przesuniecie glosu ma sens tylko przy zaznaczonym "Glos"
+        self.pole_poltony.setEnabled(self.pole_glos.isChecked())
         self.odswiez()
         self.zadania_zmienione.emit()
