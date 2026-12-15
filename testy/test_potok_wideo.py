@@ -198,6 +198,87 @@ def test_tekst_w_tle_blad():
     w_tle.zamknij()
 
 
+# ruch kamery przesuwa wszystkie tory twarzy, a ich predkosc zostaje (to wlasny ruch osoby)
+def test_tracker_twarzy_ruch_kamery():
+    from chillicenzo.potoki.wideo.face_censor_engine import FaceTracker
+
+    tracker = FaceTracker()
+    tracker.update(np.array([[100, 100, 200, 220]], np.float32), [None])
+    tracker.przesun(-40, 5)
+    tor = next(iter(tracker.tracks.values()))
+    assert tor["box"].tolist() == [60, 105, 160, 225]
+    assert tor["vel"].tolist() == [0, 0, 0, 0]
+    # nastepne wykrycie w nowym miejscu laczy sie z tym samym torem
+    wynik = tracker.update(np.array([[62, 104, 162, 226]], np.float32), [None])
+    assert [tid for tid, _, _ in wynik] == [tor_id for tor_id in tracker.tracks]
+
+
+# ruch kamery: tresc przesunieta w lewo daje ujemne dx (w pikselach pelnej klatki)
+def test_ruch_kamery():
+    rng = np.random.default_rng(0)
+    duza = cv2.GaussianBlur(rng.integers(0, 255, (1200, 2100), dtype=np.uint8), (0, 0), 4)
+    ruch = tekst.RuchKamery()
+    assert ruch.zmierz(duza[50:1130, 50:1970]) == (0.0, 0.0, True)  # pierwsza klatka
+    dx, dy, pewny = ruch.zmierz(duza[50:1130, 50 + 24:1970 + 24])  # kamera w prawo o 24 px
+    assert pewny
+    assert abs(dx + 24) <= 2 and abs(dy) <= 2
+
+
+# kamera jedzie: ramka z wykrycia idzie za napisem w klatkach pomiedzy wykryciami
+def test_tekst_w_tle_ruch_kamery():
+    co_ile = tekst.CO_ILE_KLATEK
+    krok = 30  # tresc przesuwa sie o 30 px w prawo co klatke
+
+    # napis w miejscu zaleznym od numeru klatki (zapisanego w pikselach), widoczny tylko w pierwszym wykryciu
+    class JedzieNapis(AtrapaTekstu):
+        def znajdz(self, klatka):
+            if klatka[0, 0, 0] == 0:
+                return [[[100, 100], [200, 100], [200, 130], [100, 130]]]
+            return []
+
+    w_tle = tekst.TekstWTle(JedzieNapis(), rozmiar=(4000, 1000))
+    gotowe = []
+    for nr in range(3 * co_ile):
+        klatka = np.full((40, 80, 3), nr, np.uint8)
+        gotowe += w_tle.dodaj(nr, klatka, klatka, przesuniecie=(krok if nr else 0, 0))
+    gotowe += w_tle.zakoncz()
+
+    ramki = {nr: r for nr, _, r in gotowe}
+    assert ramki[0] == [[100, 100, 200, 130]]
+    # w klatce 5 napis jest 150 px dalej; ramka musi go zakryc w calosci
+    x1, y1, x2, y2 = ramki[5][0]
+    assert x1 <= 100 + 5 * krok and x2 >= 200 + 5 * krok and y1 <= 100 and y2 >= 130
+
+
+# napis jedzie sam (kamera stoi): miedzy wykryciem przed i po rozmazujemy cala droge
+def test_tekst_w_tle_droga_napisu():
+    co_ile = tekst.CO_ILE_KLATEK
+
+    class Auto(AtrapaTekstu):
+        def znajdz(self, klatka):
+            x = 100 + 10 * int(klatka[0, 0, 0])  # 10 px na klatke
+            return [[[x, 100], [x + 100, 100], [x + 100, 130], [x, 130]]]
+
+    w_tle = tekst.TekstWTle(Auto())
+    gotowe = []
+    for nr in range(3 * co_ile):
+        klatka = np.full((40, 80, 3), nr, np.uint8)
+        gotowe += w_tle.dodaj(nr, klatka, klatka)
+    gotowe += w_tle.zakoncz()
+    ramki = {nr: r for nr, _, r in gotowe}
+    # w klatce 4 napis jest na x 140-240: miedzy wykryciem 0 (100-200) i 8 (180-280)
+    assert any(r[0] <= 140 and r[2] >= 240 for r in ramki[4])
+
+
+# ramka przesunieta poza kadr jest przycinana albo wyrzucana, a powtorki i ramki w innych znikaja
+def test_przytnij_i_uprosc_ramki():
+    w_tle = tekst.TekstWTle(AtrapaTekstu(), rozmiar=(100, 50))
+    assert w_tle.przytnij([[-10, 5, 20, 60], [120, 0, 150, 10]]) == [[0, 5, 20, 50]]
+    w_tle.zamknij()
+    assert tekst.uprosc_ramki([[0, 0, 10, 10], [0, 0, 10, 10], [2, 2, 5, 5], [20, 0, 30, 10]]) == [
+        [0, 0, 10, 10], [20, 0, 30, 10]]
+
+
 # napis stojacy w miejscu czytamy raz (i co jakis czas od nowa), a przesuniety od razu
 def test_pamiec_odczytow():
     class Liczacy(AtrapaTekstu):
