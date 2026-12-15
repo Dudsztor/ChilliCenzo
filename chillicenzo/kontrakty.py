@@ -158,7 +158,7 @@ class Uzytkownik:
     rola: str  # ROLA_OPERATOR, ROLA_ZATWIERDZAJACY, ROLA_ADMIN albo ROLA_ARCHIWUM
 
 
-# zly login, haslo, kod 2FA albo zablokowane konto
+# zly login, haslo, kod 2FA albo wylaczone konto
 class BladLogowania(Exception):
     pass
 

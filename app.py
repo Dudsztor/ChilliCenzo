@@ -7,14 +7,16 @@ import threading
 
 from PySide6.QtWidgets import QApplication, QDialog
 
-from chillicenzo.atrapy import AtrapaUwierzytelniania
 from chillicenzo.dane import magazyn, reporterzy
 from chillicenzo.logi import ustaw_logi
+from chillicenzo.gui.konfiguracja_konta import OknoKonfiguracjiKonta
+from chillicenzo.gui.dostepnosc import wlacz_wskaznik_fokusu
 from chillicenzo.gui.okno_glowne import OknoGlowne
 from chillicenzo.gui.okno_logowania import OknoLogowania
 from chillicenzo.potoki.audio.whisper_vulkan import przygotuj_vulkan_jesli_potrzeba
 from chillicenzo.potoki.broker.uruchom import zbuduj_programy
 from chillicenzo.potoki.serwer_rtsp import zatrzymaj_serwer
+from chillicenzo.uslugi.logowanie import Uwierzytelnianie
 
 # logi do pliku logi/chillicenzo.log
 ustaw_logi()
@@ -31,17 +33,34 @@ except magazyn.BladMagazynu:
     logging.getLogger("chillicenzo").exception("Nie udalo sie sprawdzic magazynu na starcie")
 
 app = QApplication(sys.argv)
+# wyrazna ramka wokol elementu z fokusem, w jasnym i ciemnym motywie (WCAG 2.4.7)
+wskaznik_fokusu = wlacz_wskaznik_fokusu(app)
 # lokalny serwer RTSP (tryb na zywo) konczymy razem z programem (po awarii zamknie go system, patrz serwer_rtsp)
 app.aboutToQuit.connect(zatrzymaj_serwer)
 
-# na razie atrapa: konta "admin" i "archiwum", dowolne haslo, kod 2FA 000000
-# jak bedzie prawdziwe logowanie, to podmieniamy tylko te linijke
-uwierzytelnianie = AtrapaUwierzytelniania()
+# logowanie haslem i kodem z aplikacji (2FA), konta w zaszyfrowanym magazyn/uzytkownicy.json
+# atrapa (dowolne haslo, kod 000000) jest juz tylko w testach
+uwierzytelnianie = Uwierzytelnianie()
 
-# najpierw logowanie, jak ktos zamknie okno to konczymy program
-logowanie = OknoLogowania(uwierzytelnianie)
-if logowanie.exec() != QDialog.Accepted:
-    sys.exit(0)
+try:
+    sa_konta = uwierzytelnianie.czy_sa_konta()
+except magazyn.BladMagazynu as blad:
+    from PySide6.QtWidgets import QMessageBox
+    QMessageBox.critical(None, "ChilliCenzo", f"{blad} Bez listy kont nie da się zalogować.")
+    sys.exit(1)
+
+if not sa_konta:
+    # pierwsze uruchomienie: konto administratora z haslem i sparowanym 2FA, potem od razu do programu
+    konfiguracja = OknoKonfiguracjiKonta(uwierzytelnianie)
+    if konfiguracja.exec() != QDialog.Accepted:
+        sys.exit(0)
+    uzytkownik = konfiguracja.uzytkownik
+else:
+    # logowanie, jak ktos zamknie okno to konczymy program
+    logowanie = OknoLogowania(uwierzytelnianie)
+    if logowanie.exec() != QDialog.Accepted:
+        sys.exit(0)
+    uzytkownik = logowanie.uzytkownik
 
 # modele wczytuja juz procesy brokera przy kazdym zadaniu, tu tylko budujemy programy brokera (C)
 # i w razie potrzeby pobieramy whisper.cpp Vulkan w tle; daemon = nie blokuje zamkniecia programu
@@ -61,6 +80,6 @@ def zbuduj_programy_w_tle():
 
 threading.Thread(target=zbuduj_programy_w_tle, name="budowanie-brokera", daemon=True).start()
 
-okno = OknoGlowne(logowanie.uzytkownik)
+okno = OknoGlowne(uzytkownik, uwierzytelnianie)
 okno.show()
 sys.exit(app.exec())  # program dziala dopoki nie zamkniemy okna
