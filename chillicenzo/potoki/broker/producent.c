@@ -8,7 +8,7 @@
 // jak przetwarzanie nie nadaza, nie gubimy klatek: czekamy na wolne miejsce, a TCP wstrzymuje nadajnik
 //
 // producent.exe --id ID --film plik.mp4 [--dzwiek plik.mp3] --szerokosc W --wysokosc H --fps F
-//               --audio 0/1 --port P [--dlugosc sekundy]
+//               --audio 0/1 --port P [--dlugosc sekundy] [--dekodowanie cpu|d3d11va|cuda]
 
 #include "protokol.h"
 
@@ -137,6 +137,14 @@ int main(int argc, char **argv) {
     const char *dlugosc = argument(argc, argv, "--dlugosc", NULL);
     // obrot filmu z telefonu (0, 90, 180, 270): RTSP z -c:v copy gubi znacznik obrotu, wiec obracamy sami
     int obrot = atoi(argument(argc, argv, "--obrot", "0"));
+    // dekodowanie strumienia: "cpu" albo nazwa -hwaccel ffmpeg (np. d3d11va, cuda)
+    // film 4K H.265 z telefonu procesor dekodowal ok. 26 kl/s i to bylo najwolniejsze miejsce calego potoku
+    // jak karta nie umie zdekodowac tego formatu, ffmpeg sam wraca do dekodowania na procesorze
+    const char *dekodowanie = argument(argc, argv, "--dekodowanie", "cpu");
+    char opcja_dekodowania[64] = "";
+    if (strcmp(dekodowanie, "cpu") != 0) {
+        snprintf(opcja_dekodowania, sizeof(opcja_dekodowania), " -hwaccel %s", dekodowanie);
+    }
     const char *filtr_obrotu = "";
     if (obrot == 90) filtr_obrotu = "transpose=clock,";
     else if (obrot == 180) filtr_obrotu = "hflip,vflip,";
@@ -190,16 +198,17 @@ int main(int argc, char **argv) {
     char polecenie[4096];
     int n;
     if (rtsp_url) {
-        n = snprintf(polecenie, sizeof(polecenie), "ffmpeg -hide_banner -loglevel error -rtsp_transport tcp");
+        n = snprintf(polecenie, sizeof(polecenie), "ffmpeg -hide_banner -loglevel error%s -rtsp_transport tcp",
+                     opcja_dekodowania);
         if (dlugosc) n += snprintf(polecenie + n, sizeof(polecenie) - n, " -t %s", dlugosc);
         n += snprintf(polecenie + n, sizeof(polecenie) - n,
                       " -i \"%s\" -map 0:v:0 -vf scale=%d:%d -r %s -pix_fmt yuv420p -f rawvideo pipe:1",
                       rtsp_url, szer, wys, fps);
     } else {
         n = snprintf(polecenie, sizeof(polecenie),
-                     "ffmpeg -hide_banner -loglevel error -rtsp_flags listen -i rtsp://127.0.0.1:%d/film "
+                     "ffmpeg -hide_banner -loglevel error%s -rtsp_flags listen -i rtsp://127.0.0.1:%d/film "
                      "-map 0:v:0 -vf %sscale=%d:%d -r %s -pix_fmt yuv420p -f rawvideo pipe:1",
-                     port, filtr_obrotu, szer, wys, fps);
+                     opcja_dekodowania, port, filtr_obrotu, szer, wys, fps);
     }
     if (z_dzwiekiem) {
         snprintf(polecenie + n, sizeof(polecenie) - n, " -map 0:a:0 -vn -ac 1 -ar 16000 -f s16le -y \"%s\"",
