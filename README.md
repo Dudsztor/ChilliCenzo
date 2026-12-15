@@ -18,7 +18,7 @@ Po zainstalowaniu Pythona (`3.11–3.14`) i gcc z [MSYS2](https://www.msys2.org/
 - **Git Bash:** uruchom `./uruchom.sh`
 - **Sama instalacja w PowerShell:** `.\instaluj.ps1`
 
-Przy pierwszym uruchomieniu skrypt sam utworzy `.venv`, w razie potrzeby doinstaluje `Gyan.FFmpeg` przez `winget`, zainstaluje zależności razem z `onnxruntime-directml`, pobierze model `pl_core_news_lg` oraz przygotuje `whisper.cpp` (Vulkan), po czym otworzy aplikację. Aplikacja sprawdza i pobiera binarki Vulkan również automatycznie w tle przy starcie `app.py` (jeśli nie wykryje CUDA).
+Przy pierwszym uruchomieniu skrypt sam utworzy `.venv`, w razie potrzeby doinstaluje `Gyan.FFmpeg` przez `winget`, zainstaluje zależności razem z `onnxruntime-directml`, pobierze modele spaCy `pl_core_news_lg` i `en_core_web_md` (mowa po polsku i po angielsku) oraz przygotuje `whisper.cpp` (Vulkan), po czym otworzy aplikację. Aplikacja sprawdza i pobiera binarki Vulkan również automatycznie w tle przy starcie `app.py` (jeśli nie wykryje CUDA).
 
 ### Instalacja ręczna
 
@@ -34,6 +34,7 @@ Modele do przetwarzania (twarze, tekst, mowa):
 pip install opencv-python insightface faster-whisper spacy
 pip install --no-deps rapidocr_onnxruntime pyclipper shapely PyYAML six
 python -m spacy download pl_core_news_lg
+python -m spacy download en_core_web_md
 ```
 
 Broker (programy w C) kompiluje się sam przy pierwszym zadaniu, potrzebny jest gcc z [MSYS2](https://www.msys2.org/)
@@ -60,7 +61,7 @@ pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*"
 
 Bez nich (albo bez karty NVIDIA) mowa jest rozpoznawana na procesorze, w logach widać, gdzie liczy.
 
-Model twarzy (buffalo_l, ok. 280 MB) pobiera się sam przy pierwszym przetwarzaniu do `~/.insightface`,
+Modele twarzy (wykrywanie: RetinaFace, ok. 12,5 MB; rozpoznawanie: buffalo_l, ok. 280 MB) pobierają się same przy pierwszym przetwarzaniu do `~/.insightface`,
 a model mowy (Whisper small, ok. 480 MB) do `~/.cache/huggingface`. Do zmiany głosu ffmpeg musi
 mieć filtr `rubberband` (jest w pełnych buildach, np. gyan.dev).
 

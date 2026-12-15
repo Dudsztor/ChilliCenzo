@@ -80,6 +80,37 @@ def interaktywne(korzen):
     return [w for w in korzen.findChildren(QWidget) if dostepnosc.przyjmuje_fokus(w)]
 
 
+# "Na zywo": Tab przechodzi z "Strumien RTSP" (przez adres i "Sprawdz zrodlo") na "Film z magazynu",
+# Spacja go wybiera, a zaznaczone zostaje zawsze dokladnie jedno zrodlo
+def test_tab_dochodzi_do_filmu_z_magazynu(app, tmp_path):
+    okno = okno_dla(ROLA_ADMIN, tmp_path)
+    strona = okno.zakladki.widget(2)
+    okno.zakladki.setCurrentIndex(2)
+    app.processEvents()
+    strona.wybor_rtsp.setFocus()
+    odwiedzone = []
+    for _ in range(4):
+        QTest.keyClick(QApplication.focusWidget(), Qt.Key_Tab)
+        odwiedzone.append(QApplication.focusWidget())
+        if odwiedzone[-1] is strona.wybor_filmu:
+            break
+    assert odwiedzone[-1] is strona.wybor_filmu, [type(w).__name__ for w in odwiedzone]
+
+    QTest.keyClick(strona.wybor_filmu, Qt.Key_Space)
+    assert strona.wybor_filmu.isChecked() and not strona.wybor_rtsp.isChecked()
+    assert not strona.pole_adresu.isEnabled()
+    # Spacja na juz zaznaczonym niczego nie odznacza
+    QTest.keyClick(strona.wybor_filmu, Qt.Key_Space)
+    assert strona.wybor_filmu.isChecked() and not strona.wybor_rtsp.isChecked()
+    # i z powrotem: Shift+Tab wraca na "Strumien RTSP" (adres jest teraz wylaczony)
+    QTest.keyClick(strona.wybor_filmu, Qt.Key_Backtab)
+    assert QApplication.focusWidget() is strona.wybor_rtsp
+    QTest.keyClick(strona.wybor_rtsp, Qt.Key_Space)
+    assert strona.wybor_rtsp.isChecked() and not strona.wybor_filmu.isChecked()
+    assert strona.pole_adresu.isEnabled()
+    okno.close()
+
+
 # 2.1.1 / 2.1.2: Tab od pierwszego pola obchodzi cale okno i wraca na poczatek, po drodze trafia
 # w kazdy wlaczony element zakladki
 def test_tab_obchodzi_cala_zakladke(zakladka):

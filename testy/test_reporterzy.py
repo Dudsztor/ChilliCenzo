@@ -119,3 +119,23 @@ def test_naprawa_po_przerwaniu(tmp_path):
     assert (folder / "wynik_ok.mp4").exists()
     assert not (folder / "niedokonczony.mp4").exists()
     assert (folder / "reporterzy.json").exists()  # pliki, ktore nie sa filmami, zostaja
+
+
+# plik z rozszerzeniem zdjecia, ktory zdjeciem nie jest, jest odrzucany (i nic po nim nie zostaje)
+def test_reporter_falszywe_zdjecie(tmp_path, wektor):
+    folder = tmp_path / "magazyn"
+    falszywe = tmp_path / "notatka.png"
+    falszywe.write_text("to nie jest obraz", encoding="utf-8")
+    puste = tmp_path / "puste.jpg"
+    puste.write_bytes(b"")
+    for plik in (falszywe, puste):
+        with pytest.raises(BladMagazynu, match="nie da się otworzyć"):
+            reporterzy.dodaj_reportera("Anna", [wektor, str(plik)], folder)
+    assert reporterzy.wczytaj_reporterow(folder) == []
+    assert not (folder / "reporterzy").exists()
+    # prawdziwe zdjecie w folderze z polskimi znakami przechodzi
+    polski = tmp_path / "zdjęcia żółć"
+    polski.mkdir()
+    zdjecie = polski / "łąka.png"
+    zdjecie.write_bytes(open(wektor, "rb").read())
+    assert reporterzy.dodaj_reportera("Anna", [str(zdjecie)], folder)["nazwa"] == "Anna"

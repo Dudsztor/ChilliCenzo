@@ -663,7 +663,79 @@ def test_reguly_mail_i_imie():
     maile = reguly.znajdz_maile(slowa("mój 0 mail 1 to 2 ziemniak 3 małpa 4 gmail 5 .com 6 i 7 tyle 8"))
     assert maile and min(p["start_sec"] for p in maile) == 2
     imiona = reguly.znajdz_imiona(slowa("Nazywam 0 się 1 Jan 2 Kowalski. 3 Dzień 4"))
-    assert [(p["start_sec"], p["end_sec"]) for p in imiona] == [(2, 3.1)]
+    assert [(p["start_sec"], p["end_sec"]) for p in imiona] == [(1, 3.1)]  # razem z ostatnim slowem zwrotu
+
+
+# mowa po angielsku: podpowiedzi, zwroty i maile dzialaja zawsze, liczby slowami tylko dla jezyka "en"
+def test_reguly_po_angielsku():
+    znalezione = reguly.znajdz_liczby(slowa("my 0 phone 1 number 2 is 3 five 4 five 5 five, 6 twenty-one 7 ok 8"), "en")
+    assert [(p["start_sec"], p["end_sec"]) for p in znalezione] == [(2.1, 7.1)]  # od konca slowa "number"
+    # krotka liczba po podpowiedzi ("zip code") i slowo zaraz za nia
+    znalezione = reguly.znajdz_liczby(slowa("the 0 zip 1 code 2 is 3 902 4 Boston 5 and 6"), "en")
+    assert [(p["start_sec"], p["end_sec"]) for p in znalezione] == [(4, 5.1)]
+    # zwykle zdanie z jedna liczba zostaje
+    assert reguly.znajdz_liczby(slowa("I 0 have 1 two 2 cats 3 and 4 one 5 dog 6"), "en") == []
+    # po polsku "one" i "ten" to zwykle slowa, nawet zaraz po podpowiedzi
+    assert reguly.cyfry_slowne("ten") == 0 and reguly.cyfry_slowne("ten", "en") == 2
+    assert reguly.cyfry_slowne("one-way", "en") == 0
+    assert reguly.znajdz_liczby(slowa("ten 0 numer 1 one 2 mają 3 ten 4 sam 5")) == []
+    # polskie liczby slowami lapiemy tez wtedy, gdy Whisper zle rozpoznal jezyk
+    assert reguly.znajdz_liczby(slowa("tak 0 sześć 1 siedem 2 osiem 3 nie 4"), "en") != []
+
+    imiona = reguly.znajdz_imiona(slowa("Hello, 0 my 1 name 2 is 3 John 4 Smith. 5 Nice 6"))
+    assert [(p["start_sec"], p["end_sec"]) for p in imiona] == [(3, 5.1)]
+    maile = reguly.znajdz_maile(slowa("write 0 to 1 john 2 at 3 outlook 4 please 5"))
+    assert maile and min(p["start_sec"] for p in maile) == 2
+
+
+# wzorce adresow obu jezykow ida zawsze, a jezyk ostatniej transkrypcji wybiera tylko model spaCy
+def test_pii_po_angielsku_i_wybor_jezyka():
+    import types
+
+    from chillicenzo.potoki.audio.audio_censor_engine import AudioCensorEngine, wybierz_jezyk
+    from chillicenzo.potoki.audio.pii_detector import PIIDetector
+
+    detektor = PIIDetector()
+    uzyte = []
+    detektor._nlp = {jezyk: (lambda tekst, jezyk=jezyk: uzyte.append(jezyk) or types.SimpleNamespace(ents=[]))
+                     for jezyk in ("pl", "en")}
+    znalezione = detektor.detect(slowa("I 0 live 1 at 2 12 3 Baker 4 Street 5 in 6 town 7 SW1A 8 1AA 9 ok 10"))
+    assert [(p.entity_type, round(p.start_sec, 2), round(p.end_sec, 2)) for p in znalezione] == [("ADDRESS", 2.95, 5.15), ("ADDRESS", 7.95, 9.15)]
+    assert detektor.detect(slowa("mieszkam 0 przy 1 ulicy 2 Długiej 3 5 4 w 5 mieście 6"))[0].entity_type == "ADDRESS"
+    assert uzyte == ["pl", "pl"]
+    detektor.language = "en"
+    detektor.detect(slowa("hello 0 there 1"))
+    assert uzyte[-1] == "en"
+
+    # lepszy z naszych dwoch jezykow, nawet gdy Whisper "uslyszal" inny; remis i cisza = poprzedni
+    assert wybierz_jezyk([("ru", 0.5), ("en", 0.3), ("pl", 0.2)]) == "en"
+    assert wybierz_jezyk([("en", 0.2), ("pl", 0.7)], "en") == "pl"
+    assert wybierz_jezyk(None, "en") == "en" and wybierz_jezyk([]) == "pl"
+
+    # silnik: jezyk zgadniety przez Whispera trafia do detektora, a przy innym jezyku liczy jeszcze raz
+    class AtrapaWhispera:
+        def __init__(self):
+            self.wywolania = []
+            self.szanse = [("de", 0.5), ("en", 0.4), ("pl", 0.1)]
+            self.slowa = [types.SimpleNamespace(word=" hello", start=0.0, end=0.5)]
+
+        def transcribe(self, pcm, language=None, **opcje):
+            self.wywolania.append(language)
+            info = types.SimpleNamespace(language=language or self.szanse[0][0], all_language_probs=self.szanse)
+            return [types.SimpleNamespace(words=self.slowa)], info
+
+    silnik = AudioCensorEngine()
+    silnik._whisper = whisper = AtrapaWhispera()
+    assert silnik.jezyk == "pl"
+    silnik._transcribe_pcm(np.zeros(1600, np.float32), 0.0)
+    assert (whisper.wywolania, silnik.jezyk, silnik._pii.language) == ([None, "en"], "en", "en")
+    whisper.szanse = [("pl", 0.9), ("en", 0.1)]
+    silnik._transcribe_pcm(np.zeros(1600, np.float32), 0.0)
+    assert (whisper.wywolania[2:], silnik.jezyk, silnik._pii.language) == ([None], "pl", "pl")
+    # cisza (brak slow): zostaje jezyk poprzedniego kawalka
+    whisper.szanse, whisper.slowa = [("en", 1.0)], []
+    silnik._transcribe_pcm(np.zeros(1600, np.float32), 0.0)
+    assert silnik.jezyk == "pl"
 
 
 def test_polacz_przedzialy():
@@ -816,6 +888,108 @@ def test_rozmaz_twarz():
         assert kratki <= twarze.KRATKI_TWARZY
     # pusty wycinek nic nie psuje
     twarze.rozmaz_twarz(np.zeros((10, 10, 3), np.uint8), 5, 5, 5, 5)
+
+
+# ---------- wykrywanie twarzy (RetinaFace) ----------
+
+# kotwice: po dwie na kazde pole siatki 8, 16 i 32 px, w ulamkach obrazu
+@pytest.mark.skipif(not jest_insightface, reason="brak InsightFace")
+def test_retinaface_kotwice():
+    from chillicenzo.potoki.wideo import retinaface
+
+    kotwice = retinaface.zrob_kotwice(800, 448)
+    assert kotwice.shape == ((100 * 56 + 50 * 28 + 25 * 14) * 2, 4)
+    # pierwsze pole: srodek 4 px od rogu, boki 16 i 32 px
+    assert np.allclose(kotwice[0], [4 / 800, 4 / 448, 16 / 800, 16 / 448])
+    assert np.allclose(kotwice[1], [4 / 800, 4 / 448, 32 / 800, 32 / 448])
+    # drugie pole jest w tym samym wierszu (kolejnosc: wiersz, kolumna, bok)
+    assert np.allclose(kotwice[2, :2], [12 / 800, 4 / 448])
+    assert np.allclose(kotwice[-1], [784 / 800, 432 / 448, 512 / 800, 512 / 448])
+
+
+# NMS zostawia najpewniejsza z nakladajacych sie ramek
+@pytest.mark.skipif(not jest_insightface, reason="brak InsightFace")
+def test_retinaface_nms():
+    from chillicenzo.potoki.wideo import retinaface
+
+    ramki = np.array([[0, 0, 100, 100], [5, 5, 105, 105], [200, 200, 300, 300]], np.float32)
+    zostaja = retinaface.nms(ramki, np.array([0.6, 0.9, 0.7], np.float32), 0.4)
+    assert list(zostaja) == [1, 2]
+
+
+# dekodowanie wyjscia sieci: udawana siec oddaje jedna twarz na wybranej kotwicy,
+# a ramka i punkty wracaja w pikselach klatki (tu 2x wiekszej od obrazu sieci)
+@pytest.mark.skipif(not jest_insightface, reason="brak InsightFace")
+def test_retinaface_dekodowanie():
+    from chillicenzo.potoki.wideo import retinaface
+
+    kotwice = retinaface.zrob_kotwice(800, 448)
+    # kotwica 64 px ze srodkiem w (408, 232)
+    nr = int(np.flatnonzero(np.isclose(kotwice[:, 2], 64 / 800)
+                            & np.isclose(kotwice[:, 0], 408 / 800) & np.isclose(kotwice[:, 1], 232 / 448))[0])
+    wejscia = []
+
+    class Sesja:
+        def get_inputs(self):
+            return [type("Wejscie", (), {"name": "input"})()]
+
+        def run(self, wyjscia, dane):
+            wejscia.append(dane["input"])
+            przesuniecia = np.zeros((1, len(kotwice), 4), np.float32)
+            pewnosci = np.zeros((1, len(kotwice), 2), np.float32)
+            punkty = np.zeros((1, len(kotwice), 10), np.float32)
+            # srodek o 6,4 px w prawo, szerokosc 2x wieksza, pierwszy punkt 6,4 px nizej
+            przesuniecia[0, nr] = [1, 0, np.log(2) / 0.2, 0]
+            pewnosci[0, nr, 1] = 0.9
+            pewnosci[0, nr + 1, 1] = 0.2  # ponizej progu
+            punkty[0, nr, 1] = 1
+            return przesuniecia, pewnosci, punkty
+
+    model = retinaface.RetinaFace.__new__(retinaface.RetinaFace)
+    model.input_size = (800, 448)
+    model.det_thresh = 0.3
+    model.nms_thresh = 0.4
+    model.session = Sesja()
+    model._kotwice = {}
+
+    klatka = np.full((896, 1600, 3), 50, np.uint8)
+    ramki, punkty = model.detect(klatka, max_num=0, metric="default")
+    assert wejscia[0].shape == (1, 3, 448, 800)
+    assert np.allclose(wejscia[0][0, :, 0, 0], [50 - 104, 50 - 117, 50 - 123])
+    assert ramki.shape == (1, 5) and punkty.shape == (1, 5, 2)
+    srodek = np.array([408 + 6.4, 232])
+    assert np.allclose(ramki[0], [2 * (srodek[0] - 64), 2 * (srodek[1] - 32),
+                                  2 * (srodek[0] + 64), 2 * (srodek[1] + 32), 0.9], atol=0.01)
+    assert np.allclose(punkty[0, 0], [2 * 408, 2 * (232 + 6.4)], atol=0.01)
+    assert np.allclose(punkty[0, 1], [2 * 408, 2 * 232], atol=0.01)
+
+    # nic powyzej progu: puste tablice o wlasciwym ksztalcie
+    model.det_thresh = 0.95
+    ramki, punkty = model.detect(klatka)
+    assert ramki.shape == (0, 5) and punkty.shape == (0, 5, 2)
+
+
+# prawdziwy RetinaFace na zdjeciu szesciu osob dolaczonym do InsightFace
+@pytest.mark.skipif(not jest_insightface, reason="brak InsightFace")
+def test_retinaface_prawdziwy_model():
+    from insightface.data import get_image
+
+    silnik = twarze.zrob_silnik()
+    twarze.ustaw_rozmiar(silnik, (800, 448))
+    zdjecie = get_image("t1")
+    ramki, punkty = silnik.det_model.detect(zdjecie, max_num=0, metric="default")
+    assert ramki.shape == (6, 5) and punkty.shape == (6, 5, 2)
+    for ramka, punkty_twarzy in zip(ramki, punkty):
+        # punkty twarzy leza w ramce, lewe oko na lewo od prawego, oczy nad ustami
+        assert (punkty_twarzy[:, 0] > ramka[0]).all() and (punkty_twarzy[:, 0] < ramka[2]).all()
+        assert (punkty_twarzy[:, 1] > ramka[1]).all() and (punkty_twarzy[:, 1] < ramka[3]).all()
+        assert punkty_twarzy[0, 0] < punkty_twarzy[1, 0]
+        assert punkty_twarzy[:2, 1].max() < punkty_twarzy[3:, 1].min()
+    # max_num=1 zostawia jedna twarz
+    assert silnik.det_model.detect(zdjecie, max_num=1, metric="default")[0].shape == (1, 5)
+    # wektor cech tej samej osoby z dwoch wykryc jest taki sam
+    wektor = silnik.compute_embedding([zdjecie])
+    assert wektor.shape == (512,) and abs(np.linalg.norm(wektor) - 1) < 1e-4
 
 
 # ---------- sledzenie twarzy ----------
@@ -1053,10 +1227,11 @@ def test_wykryj_w_kawalku_granica_i_izolacja():
     assert silnik.wywolania == [(0.0, 3.0), (2.25, 6.0)]
     polaczone = glos.polacz_przedzialy(p0 + p1)
     assert len(polaczone) == 1
-    assert polaczone[0]["start_sec"] == pytest.approx(2.6 - glos.MARGINES, abs=1e-4)
-    assert polaczone[0]["end_sec"] == pytest.approx(3.5 + glos.MARGINES, abs=1e-4)
-    # scalanie z obu chunkow nie podwaja licznika slow (3 slowa numeru: 600, 123, 456)
-    assert polaczone[0]["slowa"] == 3
+    assert polaczone[0]["start_sec"] == pytest.approx(2.3 - glos.MARGINES, abs=1e-4)  # razem ze slowem "numer"
+    # w pierwszym kawalku numer konczy okno (reszta moze byc ucieta), wiec dostaje zapas na brzegu
+    assert polaczone[0]["end_sec"] == pytest.approx(2.7 + reguly.ZAPAS_NA_BRZEGU + glos.MARGINES, abs=1e-4)
+    # scalanie z obu chunkow nie podwaja licznika slow (slowo "numer" i 3 kawalki: 600, 123, 456)
+    assert polaczone[0]["slowa"] == 4
 
     # drugi niezalezny stream_id zaczyna od 0.0 bez wplywu stanu "s1"
     p_s2 = glos.wykryj_w_kawalku(silnik, chunk, 0.0, stream_id="s2", overlap_sec=0.75)
@@ -1064,3 +1239,150 @@ def test_wykryj_w_kawalku_granica_i_izolacja():
     assert len(p_s2) == 1
     silnik.reset_stream("s1")
     assert "s1" not in silnik._streams and "s2" in silnik._streams
+
+
+# wynik mniejszy niz 1920: z tekstem potok liczy na 1920, zeby drobne napisy dalo sie wykryc
+def test_rozmiar_potoku_przy_mniejszym_wyniku():
+    from chillicenzo.potoki.wideo import tekst
+
+    assert uruchom.BOK_TEKSTU == tekst.MAKS_BOK
+    # bez tekstu: od razu rozmiar wyniku, koder juz nie skaluje
+    assert uruchom.rozmiar_potoku(3840, 2160, (1280, 720), False) == (1280, 720, False)
+    # z tekstem: 4K -> 1920x1080 w potoku, do 720p skaluje koder
+    assert uruchom.rozmiar_potoku(3840, 2160, (1280, 720), True) == (1920, 1080, True)
+    # wynik 1080p ma juz 1920 na dluzszym boku, wiec nic nie tracimy
+    assert uruchom.rozmiar_potoku(3840, 2160, (1920, 1080), True) == (1920, 1080, False)
+    # film 1080p -> 720p z tekstem: potok liczy oryginal
+    assert uruchom.rozmiar_potoku(1920, 1080, (1280, 720), True) == (1920, 1080, True)
+    # powiekszanie albo inne proporcje: jak dawniej, skaluje koder
+    assert uruchom.rozmiar_potoku(1920, 1080, (3840, 2160), True) == (1920, 1080, True)
+    assert uruchom.rozmiar_potoku(1080, 1920, (1280, 720), False) == (1080, 1920, True)
+
+
+# data urodzenia: liczba obok nazwy miesiaca, razem z rokiem
+def test_reguly_daty():
+    znalezione = reguly.znajdz_daty(slowa("Urodziłem 0 się 1 14 2 maja 3 1984 4 roku 5 w 6 Bydgoszczy 7"))
+    assert [(z["entity_type"], z["start_sec"], round(z["end_sec"], 1)) for z in znalezione] == [("DATA", 1.1, 5.1)]  # od konca poprzedniego slowa
+    znalezione = reguly.znajdz_daty(slowa("born 0 on 1 May 2 14th, 3 1984 4 in 5"), "en")
+    assert [(z["start_sec"], round(z["end_sec"], 1)) for z in znalezione] == [(1.1, 4.1)]
+    # sama nazwa miesiaca to nie data
+    assert reguly.znajdz_daty(slowa("w 0 maju 1 i 2 w 3 marca 4 było 5 ciepło 6")) == []
+    assert reguly.znajdz_daty(slowa("you 0 may 1 go 2 now 3"), "en") == []
+
+
+# podpowiedz za liczba, seria dokumentu i poczatek dyktowania
+def test_reguly_numer_z_otoczeniem():
+    # "kod pocztowy" dopiero za liczba (Whisper: "katpocztowa"): wyciszamy az do tego slowa
+    znalezione = reguly.znajdz_liczby(slowa("w 0 Ice. 1 33-sta 2 ta 3 moja 4 katpocztowa. 5 dobra 6"))
+    assert [(z["start_sec"], round(z["end_sec"], 1)) for z in znalezione] == [(2, 4.1)]
+    # seria dokumentu (wielkie litery) idzie razem z numerem, od konca slowa "dowodu"
+    znalezione = reguly.znajdz_liczby(slowa("numer 0 dowodu 1 ABC 2 255255. 3 Dokument 4"))
+    assert [(z["start_sec"], round(z["end_sec"], 1)) for z in znalezione] == [(1.1, 3.1)]
+    # po slowie "numer" ktos dyktuje, a Whisper lapie tylko koniec: wyciszamy od tego slowa
+    znalezione = reguly.znajdz_liczby(slowa("mój 0 numer. 1 Ale 2 czekaj 3 00667. 3.4 no 5"))
+    assert [(round(z["start_sec"], 1), round(z["end_sec"], 1)) for z in znalezione] == [(1.1, 3.5)]
+    # podpowiedz za daleko (ponad 2,5 s): tylko sama liczba
+    znalezione = reguly.znajdz_liczby(slowa("numer 0 telefonu 1 jeżeli 2 chcesz 3 zapłatę 4 222522862 5 Dziękuję 6"))
+    assert [(z["start_sec"], round(z["end_sec"], 1)) for z in znalezione] == [(5, 5.1)]
+    # imie po zwrocie wyciszamy razem z ostatnim slowem zwrotu
+    imiona = reguly.znajdz_imiona(slowa("Mam 0 na 1 imię 2 Karol. 3 Dobra 4"))
+    assert imiona[0]["start_sec"] == 2
+
+
+# nowa twarz jest rozmazywana takze na klatkach sprzed pierwszego wykrycia (wjezdza w kadr)
+def test_ramki_wstecz():
+    from chillicenzo.potoki.wideo.twarze import RamkiWstecz
+
+    wstecz = RamkiWstecz(fps=10, szerokosc=1000, wysokosc=600, sekundy=0.3)  # czekaja 3 klatki
+    # obraz jedzie w dol o 30 px na klatke, w klatkach 0-2 nic nie wykryto
+    for nr in range(3):
+        assert wstecz.dodaj(nr, "m%d" % nr, [], (0.0, 30.0)) == []
+    # klatka 3: twarz przy gornej krawedzi; klatka 0 wychodzi juz z ramka cofnieta o ruch kamery
+    gotowe = wstecz.dodaj(3, "m3", [(7, (400, 0, 600, 200))], (0.0, 30.0))
+    assert [(nr, dane) for nr, dane, _ in gotowe] == [(0, "m0")]
+    (x1, y1, x2, y2), = gotowe[0][2]
+    assert y1 == 0 and 110 <= y2 <= 140 and x1 <= 400 and x2 >= 600  # 200 - 3 * 30, z zapasem
+    # ta sama twarz w nastepnej klatce nie jest juz nowa: klatka 1 ma tylko ramke dopisana wczesniej
+    gotowe = wstecz.dodaj(4, "m4", [(7, (400, 30, 600, 230))], (0.0, 30.0))
+    assert gotowe[0][0] == 1 and len(gotowe[0][2]) == 1
+    # koniec filmu oddaje reszte po kolei; klatki z wykryciem maja swoja ramke bez zmian
+    reszta = wstecz.zakoncz()
+    assert [nr for nr, _, _ in reszta] == [2, 3, 4]
+    assert reszta[1][2] == [(400, 0, 600, 200)] and reszta[2][2] == [(400, 30, 600, 230)]
+    assert wstecz.zakoncz() == []
+    # twarz, ktora przed wykryciem byla calkiem poza kadrem, nie dodaje pustych ramek
+    wstecz = RamkiWstecz(fps=10, szerokosc=1000, wysokosc=600, sekundy=0.3)
+    wstecz.dodaj(0, "m0", [], (0.0, 0.0))
+    gotowe = wstecz.dodaj(1, "m1", [(1, (900, 300, 1000, 400))], (-400.0, 0.0)) + wstecz.zakoncz()
+    assert gotowe[0][2] == []
+
+
+# krotka przerwa miedzy dwoma wyciszeniami tez jest wyciszana (seria danych osobowych)
+def test_polacz_serie():
+    a = {"entity_type": "ADDRESS", "start_sec": 60.0, "end_sec": 64.4, "slowa": 3}
+    b = {"entity_type": "ADDRESS", "start_sec": 66.6, "end_sec": 70.0, "slowa": 2}
+    c = {"entity_type": "PERSON", "start_sec": 80.0, "end_sec": 81.0, "slowa": 1}
+    # zwykle laczenie zostawia przerwe
+    assert len(glos.polacz_przedzialy([a, b, c])) == 3
+    serie = glos.polacz_serie([c, b, a])
+    assert [(p["start_sec"], p["end_sec"], p["slowa"]) for p in serie] == [(60.0, 70.0, 5), (80.0, 81.0, 1)]
+    # ten sam przedzial z dwoch kawalkow (zakladka) nie podwaja slow
+    assert glos.polacz_serie([a, dict(a)])[0]["slowa"] == 3
+    # dane wejsciowe zostaja bez zmian
+    assert a["end_sec"] == 64.4
+
+
+# reporter, ktorego pierwsze porownanie sie nie udalo, jest sprawdzany przy kazdym wykryciu (a nie po 30 klatkach)
+def test_reporter_sprawdzany_ponownie_od_razu():
+    from chillicenzo.potoki.wideo.face_censor_engine import FaceCensorEngine
+
+    punkty = np.array([[[130, 140], [170, 140], [150, 160], [135, 185], [165, 185]]], np.float32)
+    reporter = np.zeros(512, np.float32)
+    reporter[0] = 1.0
+    obcy = np.zeros(512, np.float32)
+    obcy[1] = 1.0
+
+    class Wykrywanie:
+        def detect(self, klatka, max_num=0, metric="default"):
+            return np.array([[100, 100, 200, 220, 0.9]], np.float32), punkty
+
+    class Rozpoznawanie:
+        def __init__(self, wektory):
+            self.wektory = list(wektory)  # co zwracaja kolejne porownania (ostatni juz zawsze)
+            self.ile = 0
+
+        def get_feat(self, twarze):
+            self.ile += 1
+            wektor = self.wektory.pop(0) if len(self.wektory) > 1 else self.wektory[0]
+            return np.tile(wektor, (len(twarze), 1))
+
+    def silnik_z(wektory):
+        silnik = FaceCensorEngine.__new__(FaceCensorEngine)
+        silnik.detect_interval = 2
+        silnik.similarity_threshold = 0.38
+        silnik.reverify_interval = 30
+        silnik.bob_lost_tolerance = 3
+        silnik.bbox_padding = 0.25
+        silnik.censor_policy = "except_bob"
+        silnik.det_model = Wykrywanie()
+        silnik.rec_model = Rozpoznawanie(wektory)
+        silnik._streams = {}
+        return silnik
+
+    def przebieg(silnik, wektor, klatek):
+        klatka = np.full((400, 400, 3), 200, np.uint8)
+        return [silnik.process_frame(klatka, wektor, stream_id="t", fps=30)[0]["censor"] for _ in range(klatek)]
+
+    # pierwsze porownanie nieudane (np. twarz w ruchu), drugie udane: zakryte tylko klatki 0-1
+    silnik = silnik_z([obcy, reporter])
+    assert przebieg(silnik, reporter, 12) == [True, True] + [False] * 10
+    # rozpoznany reporter jest juz sprawdzany rzadko (co 30 klatek), a nie przy kazdym wykryciu
+    assert silnik.rec_model.ile == 2
+    # obca osoba: sprawdzana przy kazdym wykryciu (co 2 klatki) i caly czas zakryta
+    silnik = silnik_z([obcy])
+    assert przebieg(silnik, reporter, 12) == [True] * 12
+    assert silnik.rec_model.ile == 6
+    # bez zdjec reportera nie sprawdzamy czesciej niz dawniej
+    silnik = silnik_z([obcy])
+    assert przebieg(silnik, np.zeros(512, np.float32), 12) == [True] * 12
+    assert silnik.rec_model.ile == 1

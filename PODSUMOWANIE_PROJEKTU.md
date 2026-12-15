@@ -28,10 +28,10 @@ Wszystko liczy się lokalnie, na komputerze użytkownika. Nic nie jest wysyłane
   - `opencv-python`, `insightface`, `faster-whisper`, `spacy`,
   - `rapidocr_onnxruntime` (bez zależności) z `pyclipper`, `shapely`, `PyYAML`, `six`,
   - `onnxruntime-directml` zamiast zwykłego `onnxruntime` (po każdej instalacji InsightFace lub faster-whisper trzeba go podmienić jeszcze raz),
-  - polski model spaCy: `python -m spacy download pl_core_news_lg`,
+  - modele spaCy, polski i angielski: `python -m spacy download pl_core_news_lg` oraz `en_core_web_md`,
   - opcjonalnie biblioteki CUDA dla Whispera: `nvidia-cublas-cu12`, `nvidia-cudnn-cu12==9.*`.
 - **Modele pobierane same przy pierwszym użyciu:**
-  - InsightFace `buffalo_l` (ok. 280 MB) do `~/.insightface`,
+  - RetinaFace (ok. 12,5 MB) i InsightFace `buffalo_l` (ok. 280 MB) do `~/.insightface`,
   - Whisper `small` (ok. 480 MB) do `~/.cache/huggingface`.
   - RapidOCR ma modele w paczce.
 
@@ -278,7 +278,7 @@ OCZEKUJE ──Start──> PRZETWARZANIE ──sukces──> DO_AKCEPTACJI ─�
 ### 9.3 Twarze (`twarze.py` + `face_censor_engine.py`)
 
 - **Rozmiar wykrywania:** dłuższy bok jest zmniejszany do 800 px, a wymiary zaokrąglane do wielokrotności 32: 1080p i 4K → 800×448, film pionowy → 448×800. Model nie liczy więc pustego czarnego pasa kwadratu 800×800 (8 ms zamiast 14 ms). Zmniejszanie dzieje się jeszcze przed blokadą karty.
-- **Wykrywanie:** SCRFD z `buffalo_l`, próg 0,30, co 2. klatkę. Pomiędzy wykryciami tracker przesuwa ramki o przewidywaną prędkość.
+- **Wykrywanie:** RetinaFace (MobileNetV2), próg 0,30, co 2. klatkę. Pomiędzy wykryciami tracker przesuwa ramki o przewidywaną prędkość.
 - **Tracker (IoU ≥ 0,15):**
   - tor bez wykrycia jest pamiętany ok. 1 s,
   - twarz chwilowo zgubiona jest **dalej rozmazywana przez 1 s** w przewidzianym miejscu, z prędkością malejącą o połowę co krok,
@@ -320,12 +320,12 @@ OCZEKUJE ──Start──> PRZETWARZANIE ──sukces──> DO_AKCEPTACJI ─�
 
 ### 9.5 Głos i dane osobowe (`potoki/audio/`)
 
-1. **Rozpoznawanie mowy:** Whisper `small` (faster-whisper), język polski, beam 5, czas każdego słowa:
+1. **Rozpoznawanie mowy:** Whisper `small` (faster-whisper), język polski albo angielski (wybierany dla każdego kawałka dźwięku), beam 5, czas każdego słowa:
    - na karcie NVIDIA przez CUDA (`int8_float16`), sprawdzane próbą na sekundzie ciszy,
    - bez CUDA na procesorze (4 wątki, żeby nie spowalniać obrazu),
    - 41 s dźwięku zajmuje ok. 5–6 s na karcie.
 2. **Dane osobowe** (`pii_detector.py`):
-   - spaCy `pl_core_news_lg`: osoby (PERSON) i miejsca (ADDRESS),
+   - spaCy `pl_core_news_lg` (polski) albo `en_core_web_md` (angielski): osoby (PERSON) i miejsca (ADDRESS),
    - wzorce regex: telefon (z +48), PESEL, NIP, REGON, kod pocztowy, ulica/aleja/plac z numerem.
 3. **Nasze reguły** (`reguly.py`), bo Whisper zapisuje liczby i słowa po swojemu:
    - kawałki liczby obok siebie („627 800 27 35”) są sklejane; od 5 cyfr wyciszamy zawsze,

@@ -165,6 +165,8 @@ class Twarze:
         self.rozmiar = (szerokosc, wysokosc)
         # ruch kamery, zeby ramki twarzy szly za obrazem miedzy wykryciami
         self.ruch = tekst.RuchKamery()
+        # klatki oddajemy z malym opoznieniem, zeby nowa twarz rozmazac tez na klatkach sprzed wykrycia
+        self.wstecz = twarze.RamkiWstecz(self.fps, szerokosc, wysokosc)
         # wykrywanie idzie na kopii zmniejszonej do rozmiaru wykrywania modelu (np. 4K -> 796x448),
         # ramki wracaja w pikselach pelnej klatki, a twarz do rozpoznawania wycinamy z pelnej klatki
         self.kopia, self.skala = (szerokosc, wysokosc), (1.0, 1.0)
@@ -185,7 +187,8 @@ class Twarze:
         self.silnik.rec_model.get_feat([np.zeros((112, 112, 3), np.uint8)])
         log.info("Model twarzy gotowy w %.1f s", time.time() - start)
 
-    # klatka -> lista wiadomosci WYNIK (dla twarzy zawsze jedna, od razu)
+    # klatka -> lista wiadomosci WYNIK; klatki wracaja z opoznieniem kilku klatek (patrz RamkiWstecz),
+    # wiec jedna klatka moze dac jeden wynik albo zaden
     def przetworz(self, polaczenie, miejsce, nr):
         start = time.perf_counter()
         yuv = polaczenie.klatka_yuv(miejsce)
@@ -207,16 +210,25 @@ class Twarze:
             if not twarz["censor"]:
                 continue
             self.rozmazane_tory.add(twarz["track_id"])
-            x1, y1, x2, y2 = twarz["bbox"]
-            kratka = max(1, min(x2 - x1, y2 - y1) // KRATKI_TWARZY)
-            ramki.append((x1, y1, x2, y2, kratka, 0))
-        wynik = w.wiadomosc(w.WIAD_WYNIK, self.rola, miejsce, nr, int((time.perf_counter() - start) * 1e6))
-        w.dodaj_ramki(wynik, ramki)
-        return [wynik]
+            ramki.append((twarz["track_id"], tuple(twarz["bbox"])))
+        czas = int((time.perf_counter() - start) * 1e6)
+        return self.wyniki(self.wstecz.dodaj(nr, miejsce, ramki, (dx, dy)), czas)
+
+    def wyniki(self, gotowe, czas=0):
+        odpowiedzi = []
+        for nr, miejsce, ramki in gotowe:
+            lista = []
+            for x1, y1, x2, y2 in ramki:
+                kratka = max(1, min(x2 - x1, y2 - y1) // KRATKI_TWARZY)
+                lista.append((x1, y1, x2, y2, kratka, 0))
+            wynik = w.wiadomosc(w.WIAD_WYNIK, self.rola, miejsce, nr, czas)
+            w.dodaj_ramki(wynik, lista)
+            odpowiedzi.append(wynik)
+        return odpowiedzi
 
     def dokoncz(self):
         self.silnik.reset_stream(self.strumien)
-        return [], len(self.rozmazane_tory)
+        return self.wyniki(self.wstecz.zakoncz()), len(self.rozmazane_tory)
 
 
 # ---------- tekst ----------
@@ -566,8 +578,9 @@ class Mowa:
                             "end_sec": p["end_sec"] - t0,
                             "censor": p.get("censor", True),
                         }
-                        for p in self.surowe_przedzialy
-                        if p.get("censor", True) and p["end_sec"] > t0 and p["start_sec"] < t1
+                        # razem z krotkimi przerwami miedzy wyciszeniami (seria danych osobowych)
+                        for p in self.glos.polacz_serie(self.surowe_przedzialy)
+                        if p["end_sec"] > t0 and p["start_sec"] < t1
                     ]
 
                 ocenzurowany = AudioCensorEngine.mute_pcm(
@@ -620,7 +633,7 @@ class Mowa:
         with self.lock:
             if self.blad is not None:
                 raise self.blad
-            przedzialy = self.glos.polacz_przedzialy(self.surowe_przedzialy)
+            przedzialy = self.glos.polacz_serie(self.surowe_przedzialy)
         if self.tempo is not None:
             log.info("Mowa: dzwiek na zywo z opoznieniem %.1f s (podnoszone %d razy)",
                      self.tempo.opoznienie_s, self.tempo.zwiekszenia)

@@ -74,13 +74,14 @@ chillicenzo/
       bin/                          skompilowane .exe (budowane automatycznie gcc z MSYS2)
     wideo/
       twarze.py                     tworzenie silnika twarzy, DirectML, blokada karty, wektor reportera
-      face_censor_engine.py         FaceCensorEngine (InsightFace buffalo_l) + FaceTracker
+      face_censor_engine.py         FaceCensorEngine (RetinaFace + ArcFace z buffalo_l) + FaceTracker
+      retinaface.py                 detektor RetinaFace (ONNX, MobileNetV2)
       tekst.py                      RapidOCR na DirectML, RuchKamery, TekstWTle, reguły napis/nie-napis
       przebieg.py, __main__.py      STARY jednoprocesowy potok (używany już tylko przez testy i CLI)
     audio/
       glos.py                       wybór backendu Whispera, strumieniowe PII, filtr ffmpeg
       audio_censor_engine.py        AudioCensorEngine (faster-whisper / zewnętrzny transkryber), mute_pcm
-      pii_detector.py               spaCy pl_core_news_lg + regexy (PESEL, telefon, NIP, REGON, kod, adres)
+      pii_detector.py               spaCy pl_core_news_lg / en_core_web_md + regexy (PESEL, telefon, NIP, REGON, kod, adres)
       reguly.py                     reguły pod błędy Whispera (liczby po kawałku, e-maile, „nazywam się”)
       whisper_vulkan.py             whisper.cpp (whisper-server.exe) przez Vulkan, pobieranie, wybór GPU
 skrypty/pobierz_whisper_vulkan.py, skrypty/pobierz_mediamtx.py (NOWY)
@@ -224,7 +225,7 @@ Flagi: `DZWIEK`, `CALA_KLATKA`, `ZRODLO_PRZERWANE`, `ZATRZYMANO`.
 
 ### 7.2 Kolejność startu (`uruchom.przetworz_film`)
 1. `ffprobe` źródła → wymiary (zaokrąglone do parzystych), fps (**maks. 30**), długość, obrót, czy jest dźwięk.
-2. **Ewentualne zmniejszenie już w producencie** (`czy_zmniejszyc_w_producencie`): jeśli wybrana rozdzielczość wyniku jest **mniejsza i ma te same proporcje** (różnica < 0,01), cały potok liczy od razu mniejsze klatki (np. 4K → 1080p = 4× mniej danych na każdym etapie). W przeciwnym razie potok liczy oryginał, a skaluje dopiero koder (`-vf scale`).
+2. **Ewentualne zmniejszenie już w producencie** (`czy_zmniejszyc_w_producencie`): jeśli wybrana rozdzielczość wyniku jest **mniejsza i ma te same proporcje** (różnica < 0,01), cały potok liczy od razu mniejsze klatki (np. 4K → 1080p = 4× mniej danych na każdym etapie). W przeciwnym razie potok liczy oryginał, a skaluje dopiero koder (`-vf scale`). **Wyjątek (`rozmiar_potoku`):** gdy włączony jest Tekst, a wynik ma dłuższy bok poniżej 1920, potok liczy na 1920 (np. 4K → 1920×1080), a do rozmiaru wyniku skaluje dopiero koder — drobne napisy po zmniejszeniu do 720p nie dawały się wykryć i zostawały nierozmazane.
 3. `broker.exe` (tworzy SHM i rurę) → czeka na „BROKER gotowy”.
 4. 2× `cenzor.exe`.
 5. Procesy Pythona: `twarze`, `tekst`, `mowa` (każdy wczytuje model i rozgrzewa go **przed** rejestracją u brokera). Mowa tworzy rurę wyjściową audio przed koderem.
@@ -276,7 +277,8 @@ Flagi: `DZWIEK`, `CALA_KLATKA`, `ZRODLO_PRZERWANE`, `ZATRZYMANO`.
 Pliki: `pracownik.py` (klasa `Twarze`), `wideo/twarze.py`, `wideo/face_censor_engine.py`.
 
 ### 8.1 Model
-- **InsightFace `buffalo_l`** (~280 MB, pobierany przy pierwszym użyciu): detektor RetinaFace/SCRFD (`det_model`) + ArcFace (`rec_model`, wektor 512D).
+- **RetinaFace MobileNetV2** (`retinaface_mv2.onnx`, ~12,5 MB, pobierany przy pierwszym użyciu z wydania `yakhyo/retinaface-pytorch`, własny plik przez `CHILLICENZO_RETINAFACE_MODEL`): detektor twarzy (`det_model`).
+- **InsightFace `buffalo_l`** (~280 MB, pobierany przy pierwszym użyciu): ArcFace (`rec_model`, wektor 512D).
 - **ONNX Runtime + DirectML** (`DmlExecutionProvider`), GPU wybierane automatycznie: adapter DXGI z **największą dedykowaną VRAM** (pomija renderery programowe) albo `CHILLICENZO_GPU_ID`.
 - Rozpoznawanie w `FaceCensorEngine` startuje na CPU, ale `twarze.zrob_silnik()` podmienia je na **DirectML** (ok. 11 ms zamiast ~50 ms na twarz), liczone **po jednej twarzy** (DirectML zwalnia na stałe, gdy dostaje różne rozmiary wejścia).
 - `BLOKADA_KARTY` — globalny lock: na karcie liczy naraz tylko jeden model (DirectML wywracał proces przy równoległym użyciu z dwóch wątków). Uwaga: to lock **wewnątrz procesu**; twarze i tekst są w osobnych procesach, więc między nimi blokady nie ma.
@@ -375,7 +377,7 @@ Pliki: `pracownik.py` (klasy `Mowa`, `TempoWyjscia`), `audio/glos.py`, `audio_ce
 | 2 | **Vulkan** — `whisper-server.exe` (whisper.cpp) | lokalny HTTP `POST /inference` (WAV w pamięci, `verbose_json`), wybór pierwszej karty z `uma=0` (dedykowanej), `beam = CHILLICENZO_BEAM_CPU` (domyślnie 1), rozgrzewka 0,5 s |
 | 3 | **CPU** — faster-whisper | `int8`, `beam=1`, `temperature=0`, wątki `max(4, min(8, rdzenie/2))` |
 
-Model: `small` (`CHILLICENZO_MODEL_WHISPER`), język `pl`, `word_timestamps=True`, VAD (`min_silence 300 ms`). Do tego spaCy `pl_core_news_lg` (brak modelu = błąd od razu, żeby nie pomijać po cichu nazwisk).
+Model: `small` (`CHILLICENZO_MODEL_WHISPER`), język `pl` albo `en` (Whisper wybiera lepszy z tych dwóch dla każdego kawałka), `word_timestamps=True`, VAD (`min_silence 300 ms`). Do tego spaCy `pl_core_news_lg` i `en_core_web_md` (brak modelu = błąd od razu, żeby nie pomijać po cichu nazwisk).
 
 ### 10.2 Przepływ w procesie `mowa`
 1. `przetworz()` — kopiuje 1 s PCM ze slotu (int16 → float32) do kolejek i **natychmiast** oddaje slot (`WIAD_ZROBIONE`). Analiza mowy nigdy nie blokuje slotów wideo.
@@ -394,7 +396,7 @@ Zakładka 2 s zamiast 0,75 s: Whisper potrafił pominąć mowę na samym końcu 
   - liczebniki słowami („sześćset dwadzieścia…”);
   - e-mail (`@`, „małpa/maupa”, gmail, onet, interia, wp.pl, .com, .pl) ± 2 słowa;
   - 2 słowa po „nazywam się / mam na imię / nazywa się”.
-- Margines **±0,25 s**, nakładające się przedziały scalane. W logach tylko typy encji, nigdy słowa.
+- Margines **±0,35 s**, nakładające się przedziały scalane. W logach tylko typy encji, nigdy słowa.
 
 ### 10.4 Tryb na żywo — równe tempo dźwięku (`TempoWyjscia`)
 Muxer trzyma obraz, aż dostanie dźwięk z tej samej chwili, więc dźwięk oddawany paczkami po 3 s dawał zacinający się obraz (3 s obrazu w 0,5 s, potem cisza; MediaMTX gubił pakiety 4K). Dlatego na żywo próbka z chwili `t` wychodzi dokładnie o `kotwica + t + opóźnienie`, kawałkami po **50 ms**.
@@ -458,7 +460,7 @@ Audio: pliki **MP3 192 kb/s** (`libmp3lame`), na żywo **AAC 128 kb/s** (jedno k
 ### 12.2 Instalacja (`instaluj.ps1`, 6 kroków)
 1. Narzędzia: natywny Python Windows **3.11–3.14** (nie MSYS2/Cygwin), FFmpeg (winget `Gyan.FFmpeg`), gcc z MSYS2 UCRT64 (ostrzeżenie, gdy brak).
 2. `.venv`.
-3. `requirements-dev.txt`, `opencv-python insightface faster-whisper spacy`, `rapidocr_onnxruntime --no-deps` (+ pyclipper, shapely, PyYAML, six), `pl_core_news_lg`.
+3. `requirements-dev.txt`, `opencv-python insightface faster-whisper spacy`, `rapidocr_onnxruntime --no-deps` (+ pyclipper, shapely, PyYAML, six), `pl_core_news_lg`, `en_core_web_md`.
 4. Odinstalowanie `onnxruntime`, instalacja **`onnxruntime-directml`** + asercja `DmlExecutionProvider`.
 5. whisper.cpp Vulkan (jeśli nie ma CUDA).
 6. MediaMTX (`skrypty/pobierz_mediamtx.py`).
@@ -546,7 +548,7 @@ Razem ~146 testów. Testy brokera wymagają Windows, gcc i ffmpeg; modele są za
 | Kartka/ekran | ≥ 3 linijki → bez odczytu |
 | Whisper | `small`, PL; CUDA beam 5 / Vulkan i CPU beam 1 |
 | Chunk / zakładka mowy | 5 s (plik), 3 s (na żywo) / 2 s |
-| Margines PII | ±0,25 s |
+| Margines PII | ±0,35 s |
 | Beep | 1000 Hz, amplituda 0,4 |
 | Zmiana głosu | domyślnie +4 półtony (rubberband) |
 | Opóźnienie dźwięku na żywo | start 6 s, rośnie przy spóźnieniach (+0,5 s zapasu) |

@@ -104,9 +104,15 @@ class ZakladkaNaZywo(QWidget):
         self.wybor_rtsp = QRadioButton("Strumi&eń RTSP")
         self.wybor_filmu = QRadioButton("&Film z magazynu (nadawany w tempie odtwarzania)")
         self.wybor_rtsp.setChecked(True)
+        # Qt w zwyklej grupie pol wyboru zatrzymuje Tab tylko na zaznaczonym (drugie wybiera sie strzalkami),
+        # wiec Tabem nie dalo sie dojsc do "Film z magazynu"; tu Tab staje na obu, a Spacja wybiera
+        # dlatego grupa nie pilnuje sama, zeby zaznaczone bylo jedno: robi to wybierz_zrodlo
         grupa_wyboru = QButtonGroup(self)
-        grupa_wyboru.addButton(self.wybor_rtsp)
-        grupa_wyboru.addButton(self.wybor_filmu)
+        grupa_wyboru.setExclusive(False)
+        for pole, rtsp in [(self.wybor_rtsp, True), (self.wybor_filmu, False)]:
+            pole.setAutoExclusive(False)
+            grupa_wyboru.addButton(pole)
+            pole.clicked.connect(lambda _=False, rtsp=rtsp: self.wybierz_zrodlo(rtsp))
         self.pole_adresu = QLineEdit()
         self.pole_adresu.setPlaceholderText("rtsp://login:hasło@adres-kamery:554/ścieżka")
         self.pole_adresu.setAccessibleName("Adres źródła RTSP")
@@ -262,6 +268,11 @@ class ZakladkaNaZywo(QWidget):
 
     def trwa_strumien(self):
         return self.watek is not None and self.watek.isRunning()
+
+    # zaznaczone jest zawsze dokladnie jedno zrodlo (klikniecie zaznaczonego go nie odznacza)
+    def wybierz_zrodlo(self, rtsp):
+        self.wybor_rtsp.setChecked(rtsp)
+        self.wybor_filmu.setChecked(not rtsp)
 
     def zmiana_zrodla(self):
         rtsp = self.wybor_rtsp.isChecked()
