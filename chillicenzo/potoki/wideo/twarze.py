@@ -119,6 +119,11 @@ class BrakDetektora(Exception):
     pass
 
 
+# co ile klatek wykrywamy twarze (miedzy wykryciami tracker przesuwa ramki: ruch kamery + wlasny ruch osoby)
+# zmienna CHILLICENZO_TWARZE_CO_ILE nadpisuje
+# 3 zamiast 2 sprawdzalismy (film 1080p): caly film 63 zamiast 65,5 s, ale odkrytych twarzy 1,9% zamiast 0,7%
+# (nowa osoba w kadrze czeka na wykrycie o klatke dluzej), wiec zostaje 2
+CO_ILE_KLATEK = int(os.environ.get("CHILLICENZO_TWARZE_CO_ILE") or "2")
 # dluzszy bok obrazu do wykrywania twarzy, tak jak w modelu (det_size 800x800)
 BOK_WYKRYWANIA = 800
 # na ile kratek dzielimy krotszy bok ramki twarzy przy pikselizacji
@@ -234,7 +239,7 @@ def wykrywanie_z_blokada(model):
 
 
 # wczytanie modelu (pierwszy raz pobiera buffalo_l, ok. 280 MB)
-def zrob_silnik(gpu_id=None):
+def zrob_silnik(gpu_id=None, co_ile=None):
     try:
         from chillicenzo.potoki.wideo.face_censor_engine import FaceCensorEngine
     except ImportError:
@@ -243,7 +248,8 @@ def zrob_silnik(gpu_id=None):
         )
     device_id = pobierz_id_karty(gpu_id)
     try:
-        silnik = FaceCensorEngine(gpu_device_id=device_id)
+        co_ile = co_ile or int(os.environ.get("CHILLICENZO_TWARZE_CO_ILE") or CO_ILE_KLATEK)
+        silnik = FaceCensorEngine(gpu_device_id=device_id, detect_interval=max(1, co_ile))
     except Exception as blad:
         # np. brak internetu przy pierwszym pobieraniu modelu
         raise BrakDetektora(f"Nie udało się wczytać modelu twarzy: {blad}")
