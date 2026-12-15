@@ -139,3 +139,33 @@ def test_reporter_falszywe_zdjecie(tmp_path, wektor):
     zdjecie = polski / "łąka.png"
     zdjecie.write_bytes(open(wektor, "rb").read())
     assert reporterzy.dodaj_reportera("Anna", [str(zdjecie)], folder)["nazwa"] == "Anna"
+
+
+# zdjecie reportera musi pokazywac twarz: puste zdjecie i rysunek sa odrzucane (prawdziwy model wykrywania)
+@pytest.mark.prawdziwe_twarze
+def test_reporter_zdjecie_bez_twarzy(tmp_path):
+    pytest.importorskip("insightface")
+    from insightface.data import get_image
+
+    folder = tmp_path / "magazyn"
+    biale = tmp_path / "biale.png"
+    cv2.imwrite(str(biale), np.full((600, 600, 3), 255, np.uint8))
+    # rysunek "buzki": kolo, dwie kropki i kreska
+    rysunek = np.full((600, 600, 3), (200, 230, 120), np.uint8)
+    cv2.circle(rysunek, (300, 300), 150, (200, 220, 250), -1)
+    cv2.circle(rysunek, (250, 270), 15, (0, 0, 200), -1)
+    cv2.circle(rysunek, (350, 270), 15, (0, 0, 200), -1)
+    cv2.line(rysunek, (260, 360), (340, 360), (0, 0, 0), 4)
+    plik_rysunku = tmp_path / "rysunek.png"
+    cv2.imwrite(str(plik_rysunku), rysunek)
+    twarz = tmp_path / "twarz.jpg"
+    cv2.imwrite(str(twarz), get_image("t1"))
+
+    for plik in (biale, plik_rysunku):
+        assert not reporterzy.czy_twarz(plik)
+        with pytest.raises(BladMagazynu, match="nie wykryto twarzy"):
+            reporterzy.dodaj_reportera("Anna", [str(twarz), str(plik)], folder)
+    assert reporterzy.wczytaj_reporterow(folder) == []
+    assert not (folder / "reporterzy").exists()
+    assert reporterzy.czy_twarz(twarz)
+    assert reporterzy.dodaj_reportera("Anna", [str(twarz)], folder)["nazwa"] == "Anna"
