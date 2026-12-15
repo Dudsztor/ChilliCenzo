@@ -1,7 +1,6 @@
 % Dokumentacja Inżynierii Wymagań – ChilliCenzo
 % Overleaf: kompilator pdfLaTeX (Menu -> Compiler -> pdfLaTeX), dwa przebiegi robi sam.
-% Zrzuty ekranu: wgraj plik do projektu i zamień \zrzut{...}{...}{...} na
-%   \obraz{nazwa_pliku.png}{Podpis}{etykieta}
+% Zrzuty ekranu: pliki PNG wgrane do projektu (nazwy w \includegraphics).
 \documentclass[11pt,a4paper]{article}
 
 \usepackage[T1]{fontenc}
@@ -147,7 +146,7 @@ Co aplikacja przyjmuje na wejściu? & Plik wideo MP4 lub MOV albo strumień RTSP
 Co jest wynikiem działania? & Zaszyfrowany plik MP4 lub MOV albo strumień RTSP. & Wynik zawsze w H.264.
   Strumień jest też zapisywany w magazynie jako MP4. \\
 Jak długie mogą być nagrania? & Film maksymalnie 30 minut, transmisja na żywo bez limitu. & Dłuższy film
-  jest odrzucany przy wczytaniu. \\
+  jest odrzucany przy wczytaniu (z tolerancją 0,5 s na zaokrąglenie w pliku). \\
 Jaka ma być rozdzielczość wyniku? & Jak oryginał albo od 1280$\times$720 do 3840$\times$2160. &
   Przetwarzanie najwyżej 30 klatek na sekundę. \\
 W jakim języku są nagrania? & Po polsku lub po angielsku. & Aplikacja sama rozpoznaje język mowy; języka
@@ -159,10 +158,12 @@ Czyja tożsamość jest ukrywana? & Twarze wszystkich osób poza reporterem, gł
   wyjątku. & Bez wybranego reportera rozmazywane są wszystkie twarze. \\
 Czy zdjęcia reportera trzeba wgrywać przy każdym filmie? & Nie. Aplikacja ma bazę reporterów, a do filmu
   wybiera się z niej jednego reportera. & Reporter ma od 1 do 15 zdjęć. Nowego reportera można dodać
-  w każdej chwili. \\
+  w każdej chwili. Plik, którego nie da się otworzyć jako zdjęcia, oraz zdjęcie, na którym nie widać
+  twarzy, są odrzucane. \\
 Czy głos reportera też jest modulowany? & Tak, modulowany jest głos każdej osoby na nagraniu. & - \\
 Jak maskowanie ma działać między klatkami? & Obiekty są śledzone, a maska przesuwa się razem z nimi
-  i z ruchem kamery. & Zgubiona twarz i tekst są rozmazywane jeszcze przez chwilę po utracie detekcji. \\
+  i z ruchem kamery. & Zgubiona twarz i tekst są rozmazywane jeszcze przez chwilę po utracie detekcji,
+  a nowa twarz także na klatkach tuż sprzed pierwszego wykrycia. \\
 Czy ktoś akceptuje wynik? & Przy filmach tak -- administrator akceptuje albo odrzuca zacenzurowany film.
   Przy transmisji nikt nie akceptuje. & Odrzucony film można przetworzyć ponownie. \\
 Jakie jest opóźnienie transmisji? & Cel to najwyżej 15 s. & - \\
@@ -206,17 +207,18 @@ WF-07 & Administrator uruchamia strumień na żywo ze źródła RTSP albo z film
   strumień. \\
 WF-08 & Administrator wybiera, co anonimizujemy: twarze, tekst w kadrze, głos (dowolny zestaw, co najmniej
   jedno). \\
-WF-09 & Aplikacja prowadzi bazę reporterów: administrator dodaje reportera (nazwa oraz od 1 do 15 zdjęć)
-  i usuwa go razem ze zdjęciami. \\
+WF-09 & Aplikacja prowadzi bazę reporterów: administrator dodaje reportera (nazwa oraz od 1 do 15 zdjęć
+  twarzy) i usuwa go razem ze zdjęciami. Zdjęcie bez wykrytej twarzy nie jest przyjmowane. \\
 WF-10 & Przy tworzeniu zadania administrator wybiera z bazy jednego reportera (albo żadnego); twarz
   reportera nie jest zamazywana. \\
 WF-11 & Aplikacja wykrywa i pikselizuje twarze wszystkich pozostałych osób. \\
 WF-12 & Aplikacja wykrywa i pikselizuje tekst w kadrze, w tym tablice rejestracyjne. \\
 WF-13 & Aplikacja śledzi zamaskowane obiekty między klatkami i kompensuje ruch kamery, tak by maska nie
-  znikała przy chwilowej utracie detekcji. \\
+  znikała przy chwilowej utracie detekcji i obejmowała też klatki tuż sprzed pierwszego wykrycia twarzy. \\
 WF-14 & Aplikacja moduluje głos wszystkich osób na nagraniu, także reportera. \\
 WF-15 & Aplikacja rozpoznaje mowę po polsku i po angielsku. Zagłusza wypowiedziane dane osobowe: imiona
-  i nazwiska, adresy, numery telefonu, PESEL, NIP, REGON, kody pocztowe, adresy e-mail. \\
+  i nazwiska, adresy, numery telefonu, PESEL, NIP, REGON, kody pocztowe, adresy e-mail, daty (np. urodzenia)
+  oraz inne dyktowane numery (np. dokumentu, konta). \\
 WF-16 & Wynik zapisywany jest jako MP4 lub MOV w rozdzielczości oryginału albo od 720p do 4K. \\
 WF-17 & Zacenzurowany film musi zaakceptować administrator; do tego czasu nie można go zapisać na dysku.
   Odrzucony film można przetworzyć ponownie. Transmisja nie wymaga akceptacji. \\
@@ -232,25 +234,23 @@ WF-20 & Aplikacja pokazuje statystyki dla pliku i globalne: liczbę zagłuszonyc
 
 \begin{longtable}{@{}L{1.5cm}L{2.9cm}L{3.9cm}L{6.6cm}@{}}
 \toprule
-\textbf{ID} & \textbf{Kategoria} & \textbf{Wymaganie} & \textbf{Miara} \\
+\textbf{ID} & \textbf{Kategoria} & \textbf{Wymaganie} & \textbf{Opis} \\
 \midrule
 \endhead
-WN-01 & Skuteczność & Wykrywanie twarzy & $\geq$ 97\% twarzy zakrytych rozmyciem \\
-WN-02 & Wydajność & Przetwarzanie wideo & do 30 kl/s, klatka do 3840$\times$2160 \\
-WN-03 & Wydajność & Opóźnienie transmisji na żywo & cel $\leq$ 15 s \\
-WN-04 & Bezpieczeństwo & Szyfrowanie danych & AES-256-GCM \\
-WN-05 & Bezpieczeństwo & Uwierzytelnianie & 2FA przy każdym logowaniu \\
-WN-06 & Bezpieczeństwo & Przechowywanie haseł & tylko skróty scrypt z losową solą; hasło co najmniej
+WN-01 & Wydajność & Zakres przetwarzania wideo & najwyżej 30 kl/s, klatka do 3840$\times$2160 \\
+WN-02 & Bezpieczeństwo & Szyfrowanie danych & AES-256-GCM \\
+WN-03 & Bezpieczeństwo & Uwierzytelnianie & 2FA przy każdym logowaniu \\
+WN-04 & Bezpieczeństwo & Przechowywanie haseł & tylko skróty scrypt z losową solą; hasło co najmniej
   12 znaków \\
-WN-07 & Bezpieczeństwo & Dostęp do oryginałów & tylko rola ARCHIWUM \\
-WN-08 & Bezpieczeństwo & Logi & bez haseł, kodów, treści wypowiedzi i haseł w adresach strumieni \\
-WN-09 & Niezawodność & Brak niezamazanych klatek & klatka trafia do wyniku dopiero po obu detekcjach;
+WN-05 & Bezpieczeństwo & Dostęp do oryginałów & tylko rola ARCHIWUM \\
+WN-06 & Bezpieczeństwo & Logi & bez haseł, kodów, treści wypowiedzi i haseł w adresach strumieni \\
+WN-07 & Niezawodność & Brak niezamazanych klatek & klatka trafia do wyniku dopiero po obu detekcjach;
   błąd dowolnego procesu kończy zadanie bez wyniku \\
-WN-10 & Dostępność & Interfejs GUI & zgodność z WCAG 2.1 AA: obsługa z klawiatury, widoczny fokus,
+WN-08 & Dostępność & Interfejs GUI & zgodność z WCAG 2.1 AA: obsługa z klawiatury, widoczny fokus,
   komunikaty dla czytnika ekranu \\
-WN-11 & Użyteczność & Język interfejsu & polski \\
-WN-12 & Przechowywanie & Retencja oryginałów & od 5 s do 7 dni, konfigurowalna \\
-WN-13 & Przenośność & System operacyjny & Windows; akceleracja NVIDIA, AMD i Intel z przejściem na
+WN-09 & Użyteczność & Język interfejsu & polski \\
+WN-10 & Przechowywanie & Retencja oryginałów & od 5 s do 7 dni, konfigurowalna \\
+WN-11 & Przenośność & System operacyjny & Windows; akceleracja NVIDIA, AMD i Intel z przejściem na
   procesor \\
 \bottomrule
 \end{longtable}
@@ -268,8 +268,8 @@ Z-02 & Całe przetwarzanie odbywa się lokalnie. Nagrania, zdjęcia i transkrypc
   komputer. \\
 Z-03 & Internet jest potrzebny tylko przy instalacji i pierwszym użyciu, do pobrania modeli i narzędzi
   (RetinaFace, buffalo\_l, Whisper, whisper.cpp, modele spaCy, MediaMTX). \\
-Z-04 & Na komputerze są zainstalowane: Python 3.11--3.14, FFmpeg z ffprobe oraz gcc (MSYS2) do zbudowania
-  programów brokera. \\
+Z-04 & Na komputerze są zainstalowane: Python 3.11--3.14 oraz gcc (MSYS2) do zbudowania programów
+  brokera. FFmpeg z ffprobe też jest wymagany; gdy go brakuje, instalator doinstalowuje go przez winget. \\
 Z-05 & Komputer ma kartę graficzną zgodną z DirectML (NVIDIA, AMD lub Intel). Bez niej modele liczą na
   procesorze, wolniej. \\
 Z-06 & Potok rezerwuje pamięć współdzieloną na bufor klatek 4K, niezależnie od pamięci modeli. \\
@@ -290,36 +290,39 @@ Z-13 & Użytkownik ma na telefonie aplikację uwierzytelniającą zgodną z TOTP
 
 \subsection{Zakres MVP}
 
-MVP to najmniejsza wersja, która zamyka pełny obieg jednego filmu: od wgrania, przez cenzurę obrazu
-i dźwięku, do zaakceptowanego pliku. Wszystkie wymagania z MVP są zaimplementowane.
+MVP to najmniejsza wersja, która robi to, po co system powstał: przyjmuje jeden film, cenzuruje w nim
+obraz i dźwięk i oddaje gotowy plik. Logowanie, konta, szyfrowanie magazynu, akceptacja i retencja
+chronią dane i porządkują pracę, ale sama cenzura działa bez nich, dlatego są poza MVP. Wszystkie
+wymagania z MVP są zaimplementowane.
 
 \begin{longtable}{@{}L{2.2cm}L{5.4cm}L{7.8cm}@{}}
 \toprule
 \textbf{Zakres} & \textbf{Wymagania} & \textbf{Co obejmuje} \\
 \midrule
 \endhead
-\textbf{MVP} & WF-01, WF-02 & logowanie hasłem i kodem 2FA, pierwsze konto administratora \\
 \textbf{MVP} & WF-05, WF-08, WF-16 & wgranie filmu MP4 / MOV, wybór zakresu anonimizacji, wynik
   MP4 / MOV \\
 \textbf{MVP} & WF-09, WF-10 & baza reporterów i reporter wyłączony z zamazywania \\
 \textbf{MVP} & WF-11, WF-12, WF-13 & pikselizacja twarzy i tekstu ze śledzeniem między klatkami \\
 \textbf{MVP} & WF-14, WF-15 & modulacja głosu i zagłuszanie danych osobowych w mowie \\
-\textbf{MVP} & WF-17, WF-18, WF-19 & akceptacja filmu, zaszyfrowany magazyn, retencja oryginałów \\
-\textbf{MVP} & WN-04, WN-05, WN-07, WN-09, WN-11 & szyfrowanie, 2FA, dostęp do oryginałów, brak
-  niezamazanych klatek, interfejs po polsku \\
+\textbf{MVP} & WN-01, WN-07, WN-09, WN-11 & zakres przetwarzania wideo, brak niezamazanych klatek,
+  interfejs po polsku, praca na Windows \\
 \midrule
-Poza MVP & WF-03, WF-04 & zarządzanie kontami i okno ,,Moje konto'' \\
+Poza MVP & WF-01, WF-02, WF-03, WF-04 & logowanie z 2FA, konta użytkowników i okno ,,Moje konto'' \\
 Poza MVP & WF-06 & osobny dźwięk MP3 \\
 Poza MVP & WF-07 & strumień na żywo \\
+Poza MVP & WF-17 & akceptacja filmu przez administratora \\
+Poza MVP & WF-18, WF-19 & zaszyfrowane archiwum oryginałów i retencja \\
 Poza MVP & WF-20 & statystyki \\
-Poza MVP & WN-01, WN-03, WN-10 & próg skuteczności, opóźnienie transmisji, pełna zgodność
-  z WCAG 2.1 AA \\
+Poza MVP & WN-02, WN-03, WN-04, WN-05, WN-06 & szyfrowanie, 2FA, przechowywanie haseł, dostęp do
+  oryginałów, logi bez danych wrażliwych \\
+Poza MVP & WN-08, WN-10 & zgodność z WCAG 2.1 AA, konfigurowalna retencja \\
 \bottomrule
 \end{longtable}
 
-Kryterium odbioru MVP: administrator loguje się z 2FA, wgrywa film 1080p, wybiera reportera i uruchamia
-zadanie. W wyniku twarze poza reporterem i tekst są zamazane, głos zmieniony, a dane osobowe zagłuszone.
-Wynik da się zapisać na dysku dopiero po akceptacji, a oryginał odtwarza tylko konto ARCHIWUM.
+Kryterium odbioru MVP: użytkownik wgrywa film 1080p, wybiera reportera i uruchamia zadanie. W wyniku
+twarze poza reporterem i tekst są zamazane, głos zmieniony, a dane osobowe zagłuszone. Wynik zapisuje
+się jako plik MP4 lub MOV.
 
 % =====================================================================
 \section{Ustalony format danych wejściowych}
@@ -347,7 +350,7 @@ tylko \kod{ustawienia.json}, który zawiera sam czas retencji.
 \grupa{2}{Film / zadanie (\kod{filmy.json})}
 \kod{nazwa} & oryginalna nazwa pliku \\
 \kod{plik} & losowa nazwa zaszyfrowanego oryginału w magazynie \\
-\kod{dzwiek} & zaszyfrowany osobny MP3, może być pusty \\
+\kod{dzwiek}, \kod{nazwa_dzwieku} & zaszyfrowany osobny MP3 i jego oryginalna nazwa, mogą być puste \\
 \kod{dlugosc}, \kod{rozdzielczosc}, \kod{kodek}, \kod{rozmiar} & dane odczytane z pliku przy wgrywaniu \\
 \kod{status} & OCZEKUJE / PRZETWARZANIE / DO\_AKCEPTACJI / ZAAKCEPTOWANY / ODRZUCONY \\
 \kod{ustawienia} & ustawienia zadania (niżej) \\
@@ -383,14 +386,17 @@ tylko \kod{ustawienia.json}, który zawiera sam czas retencji.
 \kod{ustawienia} & ustawienia zadania użyte w strumieniu \\
 \kod{start}, \kod{start_czas}, \kod{koniec}, \kod{czas_trwania} & czas \\
 \kod{wynik}, \kod{rozmiar_wyniku} & zaszyfrowany zapis nadanego strumienia (MP4) \\
-\kod{wynik_tymczasowy} & jawny zapis w trakcie nadawania, pusty po zakończeniu \\
+\kod{wynik_tymczasowy} & nazwa jawnego zapisu w folderze tymczasowym w trakcie nadawania, pusta po
+  zakończeniu \\
+\kod{klatki}, \kod{twarze}, \kod{klatki_z_tekstem}, \kod{wyciszenia} & statystyki nadanego strumienia \\
 \kod{opoznienie_srednie_s}, \kod{opoznienie_maks_s} & zmierzone opóźnienie obrazu \\
 \kod{zatrzymano}, \kod{zrodlo_przerwane}, \kod{blad} & jak strumień się skończył \\
 \midrule
 \grupa{2}{Reporter (\kod{reporterzy.json})}
 \kod{id} & uuid \\
-\kod{nazwa} & string, unikalna \\
-\kod{pliki} & od 1 do 15 zaszyfrowanych zdjęć (JPG, PNG, BMP, WEBP) w \kod{reporterzy/<id>/} \\
+\kod{nazwa} & string, unikalna bez względu na wielkość liter \\
+\kod{pliki} & od 1 do 15 zaszyfrowanych zdjęć (JPG, w tym .jpe i .jfif, PNG, BMP, WEBP)
+  w \kod{reporterzy/<id>/}; każdy plik musi dać się zdekodować jako obraz i zawierać twarz \\
 \midrule
 \grupa{2}{Konfiguracja (\kod{ustawienia.json})}
 \kod{retencja} & int, 5--604800 sekund \\
@@ -401,8 +407,8 @@ tylko \kod{ustawienia.json}, który zawiera sam czas retencji.
 
 \begin{itemize}
   \item Plik wejściowy ma rozszerzenie .mp4 lub .mov i kodek H.264 lub H.265; dźwięk osobno tylko jako .mp3.
-  \item Film dłuższy niż 30 minut jest odrzucany przy wczytaniu; transmisja nie ma
-        limitu.
+  \item Film dłuższy niż 30 minut (z tolerancją 0,5 s) jest odrzucany przy wczytaniu, a potok i tak
+        przycina wynik do tego limitu; transmisja nie ma limitu.
   \item Źródło strumienia to adres \kod{rtsp://} lub \kod{rtsps://} bez spacji albo film z magazynu
         w statusie OCZEKUJE lub ODRZUCONY z nieusuniętym oryginałem.
   \item Rozdzielczość wyniku to rozdzielczość oryginału albo od 1280 $\times$ 720 do 3840 $\times$ 2160.
@@ -410,12 +416,20 @@ tylko \kod{ustawienia.json}, który zawiera sam czas retencji.
   \item \kod{retencja} mieści się od 5 do 604800 (7 dni). Oryginał i osobny MP3 są usuwane, gdy od wgrania
         minie czas retencji; filmu w trakcie przetwarzania albo nadawania retencja nie rusza.
   \item Zadanie ma najwyżej jednego reportera, wybranego z bazy; reporter w bazie ma od 1 do 15 zdjęć.
+  \item Zdjęcie reportera jest przy dodawaniu próbnie dekodowane: samo rozszerzenie nie wystarcza, a plik
+        uszkodzony, pusty albo niebędący obrazem jest odrzucany i nie trafia do magazynu.
+  \item Na zdjęciu reportera musi być wykryta twarz (ten sam model co w filmach, pewność co najmniej 0,5);
+        zdjęcie bez twarzy jest odrzucane.
   \item Zdjęcia reportera zostają w bazie, dopóki reporter nie zostanie z niej usunięty; usunięcie
         reportera trwale usuwa jego zdjęcia.
   \item Wynik można zapisać na dysku dopiero w statusie ZAAKCEPTOWANY. Akceptuje administrator.
   \item Hasło ma co najmniej 12 znaków i nie zawiera loginu.
-  \item Jawne kopie plików powstają tylko na czas przetwarzania i oglądania w \kod{magazyn/tymczasowe/}
-        i są usuwane zaraz potem oraz przy starcie programu.
+  \item Jawne kopie oryginałów nie trafiają na dysk: FFmpeg i odtwarzacz czytają film i MP3 z lokalnego
+        adresu \kod{http://127.0.0.1:<port>/<token>}, pod którym aplikacja odszyfrowuje je w locie, a zdjęcia
+        reportera są odszyfrowywane w pamięci. Adres działa tylko do końca przetwarzania albo oglądania.
+  \item Jawny na dysku jest tylko powstający wynik, w \texttt{\%LOCALAPPDATA\%\textbackslash
+        ChilliCenzo\textbackslash tymczasowe}, poza magazynem. Jest szyfrowany do magazynu i usuwany zaraz po
+        zakończeniu, a folder jest czyszczony przy starcie i zamykaniu programu.
 \end{itemize}
 
 % =====================================================================
@@ -545,7 +559,7 @@ zacenzurowania.
   \draw[->] (3.3,-1.9)  -- node[kom, pos=0.27] {2. zaszyfruj oryginał} (9.9,-1.9);
   \draw[->] (0,-2.6)    -- node[kom] {3. nowe zadanie} (3.3,-2.6);
   \draw[->] (3.3,-3.3)  -- node[kom] {4. przetwórz zadanie} (6.6,-3.3);
-  \draw[->] (6.6,-4.0)  -- node[kom] {5. kopie robocze} (9.9,-4.0);
+  \draw[->] (6.6,-4.0)  -- node[kom] {5. udostępnij oryginał} (9.9,-4.0);
   \draw[->] (6.6,-4.7)  -- node[kom, pos=0.25] {6. uruchom potok} (13.2,-4.7);
   \draw[->, dashed] (13.2,-5.4) -- node[kom, pos=0.25] {7. wynik i statystyki} (6.6,-5.4);
   \draw[->] (6.6,-6.1)  -- node[kom] {8. zaszyfruj wynik} (9.9,-6.1);
@@ -558,8 +572,9 @@ zacenzurowania.
 \caption{Diagram sekwencji -- przetwarzanie filmu z akceptacją}\label{fig:sekwencja}
 \end{figure}
 
-Oryginał jest szyfrowany już przy wgraniu. Na czas przetwarzania powstaje jawna kopia robocza, usuwana
-zaraz po zakończeniu, także po błędzie. Po błędzie film wraca do statusu OCZEKUJE z opisem błędu. Przy
+Oryginał jest szyfrowany już przy wgraniu. Na czas przetwarzania magazyn udostępnia go pod lokalnym
+adresem i odszyfrowuje w locie, bez jawnej kopii na dysku; adres przestaje działać zaraz po zakończeniu,
+także po błędzie. Po błędzie film wraca do statusu OCZEKUJE z opisem błędu. Przy
 transmisji na żywo krok akceptacji nie występuje.
 
 % =====================================================================
@@ -630,26 +645,35 @@ nagrań, a oryginał odtwarza tylko konto ARCHIWUM.
 \begin{enumerate}
   \item Wgranie: \kod{magazyn.wgraj_film()} sprawdza rozszerzenie, kodek i długość (ffprobe), szyfruje plik
         do magazynu i dopisuje wpis ze statusem OCZEKUJE.
-  \item Start zadania: \kod{zadania.przetworz_zadanie()} ustawia status PRZETWARZANIE i odszyfrowuje kopie
-        robocze filmu, MP3 i zdjęć reportera do \kod{magazyn/tymczasowe/}.
+  \item Start zadania: \kod{zadania.przetworz_zadanie()} ustawia status PRZETWARZANIE i wystawia film oraz
+        MP3 pod lokalnym adresem \kod{http://127.0.0.1} (\kod{serwer_plikow.py}), spod którego FFmpeg czyta
+        treść odszyfrowywaną w locie. Zdjęcia reportera proces twarzy odszyfrowuje w pamięci.
   \item Uruchomienie potoku: \kod{uruchom.przetworz_film()} startuje \kod{broker.exe}, dwa procesy
         \kod{cenzor.exe}, trzy procesy Pythona z modelami (twarze, tekst, mowa), koder FFmpeg,
         \kod{wyjscie.exe} i \kod{producent.exe}. Producent rusza dopiero, gdy wszystkie modele są wczytane
         i rozgrzane.
   \item Wejście: producent nadaje plik jako lokalny strumień RTSP, dekoduje go do klatek \kod{yuv420p}
         (najwyżej 30 kl/s) i wkłada je do pamięci współdzielonej. Dźwięk trafia tam w krótkich kawałkach.
+        Gdy wynik ma być mniejszy niż oryginał, klatki są zmniejszane już tutaj; przy włączonym tekście
+        tylko do rozmiaru, w którym drobne napisy da się jeszcze wykryć, a resztę skaluje koder.
   \item Wykrywanie: broker wysyła każdą klatkę jednocześnie do procesu twarzy i procesu tekstu. Oba
-        odsyłają tylko prostokąty do zamazania.
+        odsyłają tylko prostokąty do zamazania, z opóźnieniem kilku klatek, żeby zamazać także klatki sprzed
+        pierwszego wykrycia.
   \item Cenzura: \kod{cenzor.exe} pikselizuje prostokąty bezpośrednio w pamięci współdzielonej, w pełnej
         rozdzielczości.
   \item Wyjście: \kod{wyjscie.exe} oddaje klatki koderowi ściśle według numerów. FFmpeg koduje obraz do
         H.264 i łączy go z dźwiękiem z procesu mowy.
-  \item Zakończenie: wynik jest szyfrowany do magazynu, kopie robocze usuwane, statystyki zapisywane,
+  \item Zakończenie: wynik jest szyfrowany do magazynu, jego jawna wersja z folderu tymczasowego usuwana,
+        lokalne adresy wyłączane, statystyki zapisywane,
         a status zmienia się na DO\_AKCEPTACJI.
 \end{enumerate}
 
-\zrzut{tutaj daj zrzut tej samej klatki filmu przed i po cenzurze: twarze, tekst}%
-      {Klatka filmu przed i po cenzurze}{fig:przed-po}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{przed_i_po.png}
+    \caption{Klatka filmu przed i po cenzurze}
+    \label{fig:przed-po}
+\end{figure}
 
 \subsection{Pamięć współdzielona i broker}
 
@@ -669,9 +693,16 @@ Detekcja działa co kilka klatek na zmniejszonej kopii obrazu, a pomiędzy detek
 ramki o przewidywaną prędkość i zmierzony ruch kamery. Zgubiona twarz jest rozmazywana jeszcze przez
 chwilę.
 
+Model wykrywa twarz dopiero wtedy, gdy widać jej większość, więc twarz wjeżdżająca w kadr byłaby przez
+kilka klatek odkryta. Dlatego proces twarzy oddaje ramki z niewielkim opóźnieniem (\kod{RamkiWstecz}):
+nowa twarz jest rozmazywana także na klatkach sprzed pierwszego wykrycia, w miejscu cofniętym o ruch
+kamery, a ramka blisko krawędzi kadru sięga do samej krawędzi.
+
 Reportera rozpoznaje ArcFace (\kod{w600k_r50.onnx} z paczki InsightFace \kod{buffalo_l}): wektor cech
 liczony z wycinka w pełnej rozdzielczości jest porównywany ze średnim wektorem z jego zdjęć. Przy
-wystarczającym podobieństwie twarz zostaje odsłonięta. Ramka twarzy jest pikselizowana z zapasem.
+wystarczającym podobieństwie twarz zostaje odsłonięta. Twarz nierozpoznana jako reporter jest porównywana
+przy każdym wykryciu, a rozpoznany reporter jest sprawdzany ponownie rzadziej. Ramka twarzy jest
+pikselizowana z zapasem.
 
 \subsection{Tekst i tablice rejestracyjne}
 
@@ -679,24 +710,31 @@ Proces tekstu używa RapidOCR (modele PP-OCRv4). Detekcja działa co kilka klate
 rozmiar ogranicza zmienna \kod{CHILLICENZO_TEKST_BOK}, z celowo niskim progiem pewności. Kilka linijek
 jedna pod drugą (kartka, ekran) jest rozmazywane bez odczytu. Pozostałe ramki są odczytywane i zostają
 tylko te, w których naprawdę jest napis. Klatka czeka na wyniki następnych detekcji, więc tekst jest
-zamazany, zanim stanie się czytelny, a ramki podążają za ruchem kamery.
+zamazany, zanim stanie się czytelny, a ramki podążają za ruchem kamery. Rozmazanie tekstu nie zależy od
+rozdzielczości wyniku: przy włączonym tekście potok liczy na klatkach co najmniej tak dużych, jak
+potrzebuje wykrywanie, a do mniejszego rozmiaru wyniku zmniejsza je dopiero koder.
 
 \subsection{Mowa}
 
 Proces mowy składa dźwięk w nachodzące na siebie okna i transkrybuje je Whisperem z czasem każdego
 słowa. Język każdego okna, polski albo angielski, Whisper wybiera sam. Silnik jest wybierany w trzech
-krokach: faster-whisper na NVIDIA CUDA, whisper.cpp przez Vulkan (karty AMD i Intel), faster-whisper na
+krokach: faster-whisper na NVIDIA CUDA, whisper.cpp przez Vulkan (karty AMD i Intel oraz NVIDIA bez CUDA), faster-whisper na
 procesorze. Dane osobowe wykrywa spaCy (\kod{pl_core_news_lg} dla polskiego, \kod{en_core_web_md} dla
 angielskiego: osoby, miejsca), wyrażenia regularne (telefon, PESEL, NIP, REGON, kod pocztowy, adres
-polski i angielski) i własne reguły pod błędy Whispera (liczby dyktowane po kawałku, e-maile,
-,,nazywam się\ldots'', ,,my name is\ldots''). Każdy przedział dostaje margines z obu stron. Dźwięk najpierw
+polski i angielski) i własne reguły pod błędy Whispera: liczby dyktowane po kawałku (także słowami),
+seria dokumentu przed numerem, daty (liczba obok nazwy miesiąca, z rokiem), e-maile oraz imię po zwrotach
+,,nazywam się\ldots'' i ,,my name is\ldots''. Słowo-podpowiedź (,,numer'', ,,telefon'', ,,PESEL'', ,,kod
+pocztowy'') sprawia, że wyciszana jest też krótka liczba obok niego i czas między nim a liczbą. Każdy
+przedział dostaje margines z obu stron, a krótka przerwa między dwoma wyciszeniami też jest wyciszana,
+więc dane podawane jedno po drugim znikają w całości -- kosztem kilku zwykłych słów obok. Dźwięk najpierw
 przechodzi przez filtr \kod{rubberband} (zmiana wysokości głosu), potem przedziały z danymi osobowymi są
 zastępowane tonem. W logach zapisywane są tylko rodzaje danych i czasy, nigdy słowa.
 
 \subsection{Kodowanie i tryb na żywo}
 
 Koder H.264 jest wybierany próbnym kodowaniem: NVENC (NVIDIA), potem AMF (AMD), na końcu x264 na
-procesorze. Dźwięk pliku to MP3, strumienia AAC. Na żywo źródłem jest zewnętrzny adres RTSP albo film
+procesorze. Dźwięk pliku to MP3, strumienia AAC; przy włączonej opcji głosu dźwięk wyniku jest
+jednokanałowy. Na żywo źródłem jest zewnętrzny adres RTSP albo film
 z magazynu nadawany w tempie odtwarzania. FFmpeg wysyła wynik równocześnie na lokalny serwer MediaMTX
 i do fragmentowanego MP4, który po zakończeniu jest szyfrowany do magazynu. Publikować na serwerze może
 tylko aplikacja (losowe hasło na sesję, tylko z tego komputera); widzowie odbierają strumień pod adresem
@@ -718,11 +756,19 @@ zegar w trakcie pracy programu oraz jego start.
 Aplikacja zaczyna od okna logowania (rys.~\ref{fig:logowanie}). Nowe konto przy pierwszym logowaniu
 zmienia hasło tymczasowe i paruje aplikację 2FA kodem QR (rys.~\ref{fig:konfiguracja}).
 
-\zrzut{tutaj daj zrzut z okna logowania}{Okno logowania}{fig:logowanie}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{okno_logowania.png}
+    \caption{Okno logowania}
+    \label{fig:logowanie}
+\end{figure}
 
-% Uwaga: na tym zrzucie nie może być widać prawdziwego kodu QR ani sekretu -- użyj konta testowego.
-\zrzut{tutaj daj zrzut z okna konfiguracji konta: nowe hasło i kod QR do 2FA, konto testowe}%
-      {Konfiguracja konta i parowanie aplikacji 2FA}{fig:konfiguracja}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{2fa.png}
+    \caption{Konfiguracja konta i parowanie aplikacji 2FA}
+    \label{fig:konfiguracja}
+\end{figure}
 
 Po zalogowaniu z 2FA administrator widzi zakładki:
 
@@ -741,35 +787,94 @@ Po zalogowaniu z 2FA administrator widzi zakładki:
 
 Konto ARCHIWUM widzi tylko zakładkę Archiwum. Każdy użytkownik ma okno ,,Moje konto'' (Ctrl+Shift+K).
 
-\zrzut{tutaj daj zrzut z zakładki Zadania}{Zakładka ,,Zadania''}{fig:zadania}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{zadania.png}
+    \caption{Zakładka ,,Zadania''}
+    \label{fig:zadania}
+\end{figure}
 
-\zrzut{tutaj daj zrzut z zakładki Nowe zadanie}{Zakładka ,,Nowe zadanie''}{fig:nowe-zadanie}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{nowe_zadanie.png}
+    \caption{Zakładka ,,Nowe zadanie''}
+    \label{fig:nowe-zadanie}
+\end{figure}
 
-\zrzut{tutaj daj zrzut z zakładki Na żywo w trakcie strumienia}{Zakładka ,,Na żywo''}{fig:na-zywo}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{na_zywo.png}
+    \caption{Zakładka ,,Na żywo''}
+    \label{fig:na-zywo}
+\end{figure}
 
-\zrzut{tutaj daj zrzut z zakładki Do akceptacji z podglądem filmu}{Zakładka ,,Do akceptacji''}{fig:akceptacja}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{do_akceptacji.png}
+    \caption{Zakładka ,,Do akceptacji''}
+    \label{fig:akceptacja}
+\end{figure}
 
-\zrzut{tutaj daj zrzut z zakładki Zaakceptowane}{Zakładka ,,Zaakceptowane''}{fig:zaakceptowane}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{zaakceptowane.png}
+    \caption{Zakładka ,,Zaakceptowane''}
+    \label{fig:zaakceptowane}
+\end{figure}
 
-\zrzut{tutaj daj zrzut z zakładki Archiwum na koncie ARCHIWUM}{Zakładka ,,Archiwum''}{fig:archiwum}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{archiwumzakl.png}
+    \caption{Zakładka ,,Archiwum''}
+    \label{fig:archiwum}
+\end{figure}
 
-\zrzut{tutaj daj zrzut z zakładki Reporterzy}{Zakładka ,,Reporterzy''}{fig:reporterzy}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{reporterzy.png}
+    \caption{Zakładka ,,Reporterzy''}
+    \label{fig:reporterzy}
+\end{figure}
 
-\zrzut{tutaj daj zrzut z zakładki Statystyki}{Zakładka ,,Statystyki''}{fig:statystyki}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{statystyki.png}
+    \caption{Zakładka ,,Statystyki''}
+    \label{fig:statystyki}
+\end{figure}
 
-\zrzut{tutaj daj zrzut z zakładki Ustawienia i retencja}{Zakładka ,,Ustawienia i retencja''}{fig:ustawienia}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{ustawienia.png}
+    \caption{Zakładka ,,Ustawienia i retencja''}
+    \label{fig:ustawienia}
+\end{figure}
 
-\zrzut{tutaj daj zrzut z zakładki Użytkownicy}{Zakładka ,,Użytkownicy''}{fig:uzytkownicy}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{users.png}
+    \caption{Zakładka ,,Użytkownicy''}
+    \label{fig:uzytkownicy}
+\end{figure}
 
-\zrzut{tutaj daj zrzut z okna Moje konto}{Okno ,,Moje konto''}{fig:moje-konto}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{moje_konto.png}
+    \caption{Okno ,,Moje konto''}
+    \label{fig:moje-konto}
+\end{figure}
 
 Cały interfejs obsługuje się z klawiatury: Ctrl+cyfra przełącza zakładki, Alt+litera uruchamia przyciski,
 Enter i Delete działają w tabelach, a F1 pokazuje listę skrótów. Element z fokusem ma grubą, kontrastową
 ramkę w jasnym i ciemnym motywie. Ważne zdarzenia są ogłaszane czytnikowi ekranu, a operacje
 nieodwracalne wymagają potwierdzenia z domyślnym ,,Nie''.
 
-\zrzut{tutaj daj zrzut z okna skrótów klawiszowych F1 i widocznej ramki fokusu}%
-      {Lista skrótów klawiszowych i wskaźnik fokusu}{fig:skroty}
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{skroty.png}
+    \caption{Lista skrótów klawiszowych}
+    \label{fig:skroty}
+\end{figure}
 
 % =====================================================================
 \section{Język implementacji i wykorzystywane technologie}

@@ -1,0 +1,465 @@
+                      WF-01 Logowanie hasłem i kodem 2FA
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Poprawne logowanie
+ Poprawne
+                                                                              2
+Błędne logowanie
+ Poprawne
+                                                                              3
+Puste pola
+ Poprawne
+                                                                              4
+Kod TOTP
+ Poprawne
+                                                                              5
+Kod zapasowy
+ Poprawne
+                                                                              6
+Ten sam kod TOTP użyty drugi raz
+ 
+                                                                              7
+Kod zapasowy użyty drugi raz
+ 
+                      WF-02 Pierwsze konto administratora
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Pierwsze konto administratora
+ Poprawne
+                                                                              2
+Walidacja loginu i hasła
+ Poprawne
+                                                                              3
+Zły kod przy parowaniu 2FA
+ Poprawne
+                                                                              4
+Okno kodów zapasowych
+ Poprawne
+                          WF-03 Zarządzanie kontami
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Dodanie konta
+ Poprawne
+                                                                              2
+Pierwsze logowanie nowego konta
+ Poprawne
+                                                                              3
+Reset hasła przez admina
+ 
+                                                                              4
+Reset 2FA przez admina
+ 
+                                                                              5
+Wyłączenie/włączenie konta
+ 
+                                                                              6
+Logowanie na wyłączone konto
+ 
+                                                                              7
+Usunięcie konta
+ 
+                                                                              8
+Ochrona własnego konta i ostatniego admina
+ 
+                          WF-04 Okno „Moje konto"
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Moje konto - zmiana hasła
+ 
+                                                                              2
+Moje konto - nowe kody zapasowe
+ 
+                                                                              3
+Moje konto - sparowanie nowej aplikacji
+ 
+                        WF-05 Wgrywanie filmu MP4 / MOV
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Wgrywanie poprawnego filmu (H.265 / H.264, .mov .mp4)
+ 
+                                                                              2
+Odrzucenie złego pliku
+ 
+                                                                              3
+Limit 30 minut
+ 
+                           WF-06 Osobny dźwięk MP3
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Osobny dźwięk MP3
+ 
+                                                                              2
+Odrzucenie dźwięku w formacie innym niż MP3
+ 
+                        WF-07 Strumień na żywo (RTSP)
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Walidacja źródła
+ 
+                                                                              2
+Film z magazynu jako źródło
+ 
+                                                                              3
+Adres RTSP jako źródło
+ 
+                                                                              4
+Niedostępne źródło
+ 
+                                                                              5
+Odbiór przez widza
+ 
+                                                                              6
+Cenzura obrazu na żywo
+ 
+                                                                              7
+Cenzura dźwięku na żywo
+ 
+                                                                              8
+Zatrzymanie strumienia
+ 
+                                                                              9
+Zaszyfrowany zapis strumienia w magazynie
+ 
+                                                                             10
+Próba uruchomienia drugiego strumienia
+ 
+                       WF-08 Wybór zakresu anonimizacji
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Pełne przetwarzanie
+ 
+                                                                              2
+Tylko wybrane opcje
+ 
+                                                                              3
+Brak zaznaczonych opcji
+ 
+                            WF-09 Baza reporterów
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Dodanie reportera
+ 
+                                                                              2
+Zdjęcie bez twarzy
+ 
+                                                                              3
+Plik niebędący zdjęciem
+ 
+                                                                              4
+Więcej niż 15 zdjęć
+ 
+                                                                              5
+Powtórzona nazwa reportera
+ 
+                                                                              6
+Usunięcie reportera
+ 
+                   WF-10 Reporter wyłączony z zamazywania
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Pominięcie reportera
+ 
+                                                                              2
+Zadanie bez reportera (zamazane wszystkie twarze)
+ 
+                           WF-11 Pikselizacja twarzy
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Rozmazywanie twarzy
+ 
+                                                                              2
+Kilka twarzy w jednym kadrze
+ 
+              WF-12 Pikselizacja tekstu i tablic rejestracyjnych
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Rozmazywanie tekstu i tablic
+ 
+                       WF-13 Śledzenie między klatkami
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Maska podąża za ruchem osoby i kamery
+ 
+                                                                              2
+Chwilowa utrata detekcji (maska nie znika)
+ 
+                                                                              3
+Twarz wchodząca w kadr (zamazana od pierwszej klatki)
+ 
+                            WF-14 Modulacja głosu
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Zmiana głosu
+ 
+                                                                              2
+Zmieniony także głos reportera
+ 
+                  WF-15 Zagłuszanie danych osobowych w mowie
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Wyciszanie danych osobowych (PL)
+ 
+                                                                              2
+Wyciszanie danych osobowych (EN)
+ 
+                                                                              3
+Imiona, nazwiska i adresy
+ 
+                                                                              4
+Numery: telefon, PESEL, NIP, REGON, kod pocztowy
+ 
+                                                                              5
+Adresy e-mail i daty
+ 
+                                                                              6
+Mowa bez danych osobowych nie jest wyciszana
+ 
+                     WF-16 Format i rozdzielczość wyniku
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Format wyniku .mp4
+ 
+                                                                              2
+Format wyniku .mov
+ 
+                                                                              3
+Rozdzielczość wyniku
+ 
+                            WF-17 Akceptacja filmu
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Podgląd w "Do akceptacji"
+ 
+                                                                              2
+Brak zapisu na dysku przed akceptacją
+ 
+                                                                              3
+Akceptacja filmu
+ 
+                                                                              4
+Odrzucenie i ponowne przetworzenie
+ 
+                                                                              5
+Zapis zaakceptowanego wyniku na dysku
+ 
+                          WF-18 Archiwum oryginałów
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Archiwum
+ 
+                                                                              2
+Odtworzenie oryginału przez konto "archiwum"
+ 
+                          WF-19 Retencja oryginałów
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Zmiana czasu retencji
+ 
+                                                                              2
+Granice retencji
+Ustawienie za małego/dużego
+                                                                              3
+Usunięcie oryginału po czasie
+ 
+                                                                              4
+Wynik zostaje po usunięciu oryginału
+ 
+                               WF-20 Statystyki
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Statystyki pliku
+ 
+                                                                              2
+Statystyki globalne
+ 
+                       WN-01 Zakres przetwarzania wideo
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Film w rozdzielczości 4K
+ 
+                                                                              2
+Film powyżej 30 kl/s (wynik najwyżej 30 kl/s)
+ 
+                           WN-02 Szyfrowanie danych
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Szyfrowanie magazynu
+ 
+                                                                              2
+Zmieniony plik magazynu jest odrzucany
+ 
+                                                                              3
+Kopie robocze usuwane po przetwarzaniu i przy starcie
+ 
+                       WN-03 2FA przy każdym logowaniu
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Logowanie samym hasłem jest niemożliwe
+ 
+                          WN-04 Przechowywanie haseł
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Hasła i kody zapasowe zapisane tylko jako skróty
+ 
+                                                                              2
+Hasło krótsze niż 12 znaków
+ 
+                                                                              3
+Hasło zawierające login
+ 
+                         WN-05 Dostęp do oryginałów
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Zakładki administratora
+ 
+                                                                              2
+Zakładki konta "archiwum"
+ 
+                                                                              3
+Odtwarzanie oryginałów tylko dla archiwum
+ 
+                       WN-06 Logi bez danych wrażliwych
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Logi bez haseł i kodów
+ 
+                                                                              2
+Logi bez treści wypowiedzi
+ 
+                                                                              3
+Adres strumienia w logach bez hasła
+ 
+                        WN-07 Brak niezamazanych klatek
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Awaria aplikacji w trakcie przetwarzania
+ 
+                                                                              2
+Błąd procesu potoku kończy zadanie bez wyniku
+ 
+                                                                              3
+Film po błędzie wraca do statusu OCZEKUJE
+ 
+                       WN-08 Dostępność (WCAG 2.1 AA)
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Obsługa klawiaturą
+ 
+                                                                              2
+Widoczny fokus (motyw jasny i ciemny)
+ 
+                                                                              3
+Komunikaty dla czytnika ekranu
+ 
+                                                                              4
+Lista skrótów (F1)
+ 
+                                                                              5
+Potwierdzenie operacji nieodwracalnych
+ 
+                           WN-09 Interfejs po polsku
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Interfejs i komunikaty po polsku
+ 
+                         WN-10 Konfigurowalna retencja
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Ustawiony czas retencji zostaje po ponownym uruchomieniu
+ 
+                          WN-11 Windows i akceleracja
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Przetwarzanie na karcie graficznej
+ 
+                                                                              2
+Przetwarzanie bez karty graficznej (na procesorze)
+ 
+                         Pozostałe (poza wymaganiami)
+Nr
+Funkcjonalność
+Uwagi
+                                                                              1
+Instalacja jednym krokiem (uruchom.bat na czystym folderze)
+ Poprawne
+                                                                              2
+Ponowne uruchomienie bez instalacji
+ Poprawne
+                                                                              3
+Usunięcie filmu
+ 
+                                                                              4
+Film bez dźwięku
+ 
+                                                                              5
+Przycisk "Anuluj"
+ 
+                                                                              6
+Zamknięcie okna w trakcie wgrywania
+ 
+                                                                              7
+Zamknięcie okna w trakcie przetwarzania
+ 
+
