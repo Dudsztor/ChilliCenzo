@@ -7,7 +7,6 @@
 #   totp_sekret (base32) albo None = 2FA jeszcze nie sparowane
 #   totp_ostatni_krok: krok ostatnio uzytego kodu (ten sam kod nie przejdzie drugi raz)
 #   kody_zapasowe: lista skrotow (jak haslo) jednorazowych kodow XXXX-XXXX
-#   nieudane_proby, zablokowane_do (czas unix)
 #   wymaga_zmiany_hasla, aktywne, utworzono, ostatnie_logowanie
 
 import hashlib

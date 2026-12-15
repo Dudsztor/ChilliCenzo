@@ -1,4 +1,4 @@
-# zakladka "Uzytkownicy" (tylko admin): konta, role, stan 2FA i blokady; dodawanie i reset kont
+# zakladka "Uzytkownicy" (tylko admin): konta, role, stan 2FA; dodawanie i reset kont
 # kazda zmiana jest w logach (kto, komu, co), hasla tymczasowe pokazujemy tylko raz
 
 import datetime
@@ -30,8 +30,6 @@ def stan_tekstem(konto):
     stany = []
     if not konto["aktywne"]:
         stany.append("wyłączone")
-    if konto["zablokowane"]:
-        stany.append("zablokowane")
     if konto["wymaga_zmiany_hasla"]:
         stany.append("hasło tymczasowe")
     return ", ".join(stany) or "aktywne"
@@ -131,14 +129,12 @@ class ZakladkaUzytkownicy(QWidget):
         self.przycisk_haslo.clicked.connect(self.resetuj_haslo)
         self.przycisk_2fa = QPushButton("Resetuj &2FA")
         self.przycisk_2fa.clicked.connect(self.resetuj_2fa)
-        self.przycisk_odblokuj = QPushButton("&Odblokuj")
-        self.przycisk_odblokuj.clicked.connect(self.odblokuj)
         self.przycisk_aktywne = QPushButton("&Wyłącz")
         self.przycisk_aktywne.clicked.connect(self.przelacz_aktywne)
         self.przycisk_usun = QPushButton("&Usuń konto")
         self.przycisk_usun.clicked.connect(self.usun)
-        self.przyciski_konta = [self.przycisk_haslo, self.przycisk_2fa, self.przycisk_odblokuj,
-                                self.przycisk_aktywne, self.przycisk_usun]
+        self.przyciski_konta = [self.przycisk_haslo, self.przycisk_2fa, self.przycisk_aktywne,
+                                self.przycisk_usun]
 
         przyciski = QHBoxLayout()
         przyciski.addWidget(self.przycisk_dodaj)
@@ -151,8 +147,7 @@ class ZakladkaUzytkownicy(QWidget):
         self.napis_stanu.setAccessibleName("Stan")
 
         uklad = QVBoxLayout(self)
-        uklad.addWidget(QLabel("Logowanie wymaga hasła i kodu z aplikacji uwierzytelniającej (2FA). "
-                               "Po 5 nieudanych próbach konto blokuje się na 15 minut.\n"
+        uklad.addWidget(QLabel("Logowanie wymaga hasła i kodu z aplikacji uwierzytelniającej (2FA).\n"
                                "Swoje hasło i 2FA zmieniasz w „Moje konto” (Ctrl+Shift+K)."))
         uklad.addLayout(przyciski)
         uklad.addWidget(self.tabela, 1)
@@ -201,7 +196,6 @@ class ZakladkaUzytkownicy(QWidget):
         for przycisk in self.przyciski_konta:
             przycisk.setEnabled(cudze)
         if konto is not None:
-            self.przycisk_odblokuj.setEnabled(cudze and konto["zablokowane"])
             self.przycisk_aktywne.setText("&Włącz" if not konto["aktywne"] else "&Wyłącz")
 
     # wykonanie zmiany konta, komunikat i odswiezenie listy
@@ -245,12 +239,6 @@ class ZakladkaUzytkownicy(QWidget):
             return
         self.wykonaj(lambda: self.uwierzytelnianie.resetuj_2fa(self.uzytkownik, konto["login"]),
                      f"Zresetowano 2FA konta „{konto['login']}”.")
-
-    def odblokuj(self):
-        konto = self.wybrane_konto()
-        if konto is not None:
-            self.wykonaj(lambda: self.uwierzytelnianie.odblokuj(self.uzytkownik, konto["login"]),
-                         f"Odblokowano konto „{konto['login']}”.")
 
     def przelacz_aktywne(self):
         konto = self.wybrane_konto()

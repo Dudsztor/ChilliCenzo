@@ -1,4 +1,4 @@
-# logowanie z 2FA: TOTP (wektory z RFC 6238), hasla scrypt, blokada po 5 probach, kody zapasowe,
+# logowanie z 2FA: TOTP (wektory z RFC 6238), hasla scrypt, kody zapasowe,
 # zarzadzanie kontami i okna przechodzone sama klawiatura
 
 import hashlib
@@ -151,32 +151,13 @@ def test_kod_zapasowy_dziala_raz(uw, zegar):
     assert uw.lista_kont()[0]["kody_zapasowe"] == logowanie.ILE_KODOW_ZAPASOWYCH - 2
 
 
-# 5 nieudanych prob = blokada 15 min, tez po ponownym uruchomieniu programu (nowy obiekt)
-def test_blokada(uw, zegar, tmp_path):
+# nieudane proby nie blokuja konta
+def test_bez_blokady(uw, zegar):
     sekret, _ = zrob_admina(uw, zegar)
-    for _ in range(logowanie.MAKS_PROB - 1):
+    for _ in range(10):
         with pytest.raises(BladLogowania, match="Nieprawidłowy"):
             uw.zaloguj("admin", "zle haslo", "123456")
-    with pytest.raises(BladLogowania, match="zablokowane"):
-        uw.zaloguj("admin", "zle haslo", "123456")
-
-    po_restarcie = Uwierzytelnianie(tmp_path, zegar)
-    zegar.dalej(14 * 60)
-    with pytest.raises(BladLogowania, match="zablokowane"):
-        po_restarcie.zaloguj("admin", HASLO, kod_teraz(sekret, zegar))
-    zegar.dalej(61)
-    assert po_restarcie.zaloguj("admin", HASLO, kod_teraz(sekret, zegar)).login == "admin"
-
-
-# udane logowanie zeruje licznik
-def test_licznik_zerowany(uw, zegar):
-    sekret, _ = zrob_admina(uw, zegar)
-    for _ in range(logowanie.MAKS_PROB - 1):
-        with pytest.raises(BladLogowania):
-            uw.zaloguj("admin", "zle", "")
-    uw.zaloguj("admin", HASLO, kod_teraz(sekret, zegar))
-    with pytest.raises(BladLogowania, match="Nieprawidłowy"):
-        uw.zaloguj("admin", "zle", "")
+    assert uw.zaloguj("admin", HASLO, kod_teraz(sekret, zegar)).login == "admin"
 
 
 def test_pierwszy_admin(uw, zegar):
@@ -432,7 +413,7 @@ def test_okno_kodow_zapasowych(app):
     assert [p.text() for p in okno.findChildren(QPushButton) if p.isDefault()] == ["&Dalej"]
 
 
-# zakladka "Uzytkownicy": lista kont, przyciski przy cudzym koncie, swoje konto zablokowane
+# zakladka "Uzytkownicy": lista kont, przyciski przy cudzym koncie, swojego konta nie zmienia
 def test_zakladka_uzytkownicy(app, uw, zegar, monkeypatch):
     from chillicenzo.gui import zakladka_uzytkownicy
     zrob_admina(uw, zegar)
@@ -448,7 +429,7 @@ def test_zakladka_uzytkownicy(app, uw, zegar, monkeypatch):
     zakladka.tabela.selectRow(0)
     assert not zakladka.przycisk_usun.isEnabled()
     zakladka.tabela.selectRow(1)
-    assert zakladka.przycisk_usun.isEnabled() and not zakladka.przycisk_odblokuj.isEnabled()
+    assert zakladka.przycisk_usun.isEnabled()
 
     monkeypatch.setattr(zakladka_uzytkownicy, "potwierdz", lambda *a: True)
     zakladka.usun()
