@@ -42,7 +42,7 @@ flowchart TB
         CUDA["1. NVIDIA CUDA\nfaster-whisper (int8_float16, beam=5)"]
         VULK["2. GPU Vulkan (AMD / Intel / NVIDIA)\nwhisper-server.exe (HTTP /inference)"]
         CPU["3. Fallback CPU\nfaster-whisper (int8, beam=1, temp=0.0)"]
-        PII["Detekcja PII\nspaCy (pl_core_news_lg) + reguly.py\n(margines ±0,25 s)"]
+        PII["Detekcja PII\nspaCy (pl_core_news_lg / en_core_web_md) + reguly.py\n(margines ±0,35 s)"]
         RB["ffmpeg -af rubberband\n(Zmiana wysokości głosu live)"]
         OUTA["Wątek _petla_wyjscia\nBuforuje bloki 1 s do przeanalizowane_do_s,\nnakłada ton beep 1 kHz na PII"]
     end
@@ -120,7 +120,7 @@ flowchart TB
   1. **NVIDIA CUDA:** `faster-whisper` (`compute_type="int8_float16"`, `beam_size=5`).
   2. **Vulkan GPU (`whisper.cpp`):** lokalny serwer `whisper-server.exe` + `ggml-vulkan.dll` (`narzedzia/whisper-vulkan/`, pobierany pomocnikiem `skrypty/pobierz_whisper_vulkan.py`), komunikacja przez lokalny HTTP `POST /inference` (WAV generowany w pamięci, bez plików tymczasowych). Funkcja `wybierz_urzadzenie_vulkan()` automatycznie wybiera pierwszą dedykowaną kartę (`uma=0`, np. AMD Radeon RX 7600S zamiast iGPU), a `parsuj_slowa_verbose_json()` scala pod-słowa BPE w pełne wyrazy z czasami `WordToken`.
   3. **CPU fallback:** `faster-whisper` (`compute_type="int8"`, `beam_size=1`, `temperature=0.0`, domyślnie `4..8` wątków CPU zależnie od liczby rdzeni).
-- **Detekcja PII:** rozpoznane słowa z czasami trafiają do `PIIDetector` (`spaCy` `pl_core_news_lg` + wzorce) oraz `reguly.py` (liczby słowne, e-maile, frazy typu „nazywam się”), z marginesem `±0.25 s`.
+- **Detekcja PII:** rozpoznane słowa z czasami trafiają do `PIIDetector` (`spaCy` `pl_core_news_lg` albo `en_core_web_md`, zależnie od języka mowy, + wzorce) oraz `reguly.py` (liczby słowne, e-maile, frazy typu „nazywam się”), z marginesem `±0.25 s`.
 - **Wątek wyjścia live (`_petla_wyjscia`) + `rubberband`:**
   - Jeśli przesunięcie półtonów ≠ 0, surowy dźwięk przechodzi na bieżąco przez `ffmpeg -af rubberband=pitch=...` (z flagami `-analyzeduration 0 -probesize 32 -flush_packets 1` oraz `stdin.flush()`).
   - `_petla_wyjscia` przytrzymuje 1-sekundowe bloki tylko do momentu `t1 <= przeanalizowane_do_s`, nakłada ton **`1000 Hz` (`beep`)** w wykrytych przedziałach PII (`AudioCensorEngine.mute_pcm`) i zapisuje wynikowy strumień `f32le` do nazwanej rury `\\.\pipe\chillicenzo_audio_out_<id>`.
