@@ -28,6 +28,9 @@ from chillicenzo.potoki.broker import wspolne as w
 
 log = logging.getLogger("pracownik")
 
+# na zywo dzwiek wychodzi do muxera kawalkami po tyle sekund (patrz TempoWyjscia)
+KAWALEK_WYJSCIA_S = 0.05
+
 # na ile kratek dzielimy krotszy bok twarzy (tak jak twarze.KRATKI_TWARZY)
 KRATKI_TWARZY = 8
 
@@ -237,7 +240,7 @@ class Tekst:
             # rozgrzanie modelu w rozmiarze tego filmu (patrz Twarze)
             detektor.znajdz(np.zeros((self.kopia[1], self.kopia[0], 3), np.uint8))
             log.info("Detektor tekstu gotowy w %.1f s", time.time() - start)
-        self.w_tle = tekst.TekstWTle(detektor, rozmiar=(szerokosc, wysokosc))
+        self.w_tle = tekst.TekstWTle(detektor, rozmiar=(szerokosc, wysokosc), na_zywo=getattr(argumenty, "na_zywo", False))
         self.ruch = tekst.RuchKamery()
         self.wysokosc = wysokosc
         self.miejsca = {}  # nr klatki -> miejsce w pamieci (klatka czeka na ramki z nastepnych wykryc)
@@ -281,6 +284,9 @@ class Tekst:
             log.info("Tekst: %d wykryc, srednio wykrywanie %.0f ms, odczyt %.0f ms", self.w_tle.ile_wykryc,
                      self.w_tle.czas_wykrywania * 1000 / self.w_tle.ile_wykryc,
                      self.w_tle.czas_odczytu * 1000 / self.w_tle.ile_wykryc)
+        if self.w_tle.pominiete_wykrycia:
+            log.warning("Tekst: wykrywanie nie nadazalo, %d wykryc zastapionych ramkami z poprzedniego",
+                        self.w_tle.pominiete_wykrycia)
         return self.wyniki(gotowe), 0
 
 
@@ -294,6 +300,48 @@ def _utworz_rure_wyjsciowa(sciezka):
     return _winapi.CreateNamedPipe(
         sciezka, PIPE_ACCESS_OUTBOUND, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 65536, 65536, 0, 0
     )
+
+
+# tryb na zywo: dzwiek wychodzi z Mowy w stalym tempie, a nie calymi kawalkami Whispera naraz
+# muxer laczy obraz z dzwiekiem, wiec trzyma obraz, az przyjdzie dzwiek z tej samej chwili: dzwiek oddawany
+# kawalkami po 3 s wypuszczal obraz paczkami (3 s obrazu w ok. 0,5 s, potem 2,5 s ciszy), widz widzial
+# zacinanie, a MediaMTX gubil czesc paczki 4K ("reader is too slow")
+# probka z chwili t strumienia wychodzi o kotwica + t + opoznienie_s (kotwica = kiedy przyszla chwila 0)
+class TempoWyjscia:
+    # o ile wiecej niz spoznienie podnosimy opoznienie, jak blok byl gotowy za pozno
+    MARGINES_S = 0.5
+
+    def __init__(self, opoznienie_s, zegar=time.perf_counter, spij=time.sleep):
+        self.opoznienie_s = opoznienie_s
+        self.zegar = zegar
+        self.spij = spij
+        self.kotwica = None
+        self.zwiekszenia = 0
+
+    # probki do chwili t strumienia wlasnie przyszly od producenta (w czasie rzeczywistym)
+    def przyszlo(self, t):
+        if self.kotwica is None:
+            self.kotwica = self.zegar() - t
+
+    # blok od chwili t jest gotowy (przeanalizowany); za pozno = podnosimy opoznienie, zeby dalej bylo rowno
+    # (jednorazowa przerwa w dzwieku i obrazie zamiast paczek przy kazdym kawalku)
+    def gotowy(self, t):
+        if self.kotwica is None:
+            return
+        spoznienie = self.zegar() - (self.kotwica + t + self.opoznienie_s)
+        if spoznienie > 0:
+            self.opoznienie_s += spoznienie + self.MARGINES_S
+            self.zwiekszenia += 1
+            log.warning("Mowa: analiza nie zdazyla, opoznienie dzwieku na zywo podniesione do %.1f s",
+                        self.opoznienie_s)
+
+    # czeka, az przyjdzie pora na probke z chwili t
+    def czekaj(self, t):
+        if self.kotwica is None:
+            return
+        reszta = self.kotwica + t + self.opoznienie_s - self.zegar()
+        if reszta > 0:
+            self.spij(reszta)
 
 
 class Mowa:
@@ -311,6 +359,11 @@ class Mowa:
         self.opoznienie_s = max(0.0, float(argumenty.opoznienie_s))
         self.rura_wyj_sciezka = argumenty.rura_audio_wyj
         self.lacznie_probek = 0
+        # na zywo: rowne tempo wyjscia (TempoWyjscia); poczatkowe opoznienie = najdluzsze czekanie na analize:
+        # blok 1 s + kawalek + zakladka (analiza konczy sie zakladke przed koncem kawalka) + czas liczenia
+        self.tempo = None
+        if getattr(argumenty, "na_zywo", False) and self.rura_wyj_sciezka:
+            self.tempo = TempoWyjscia(self.chunk_s + glos.DOMYSLNA_ZAKLADKA + 1.0)
 
         self.lock = threading.Lock()
         self.cond_wyj = threading.Condition(self.lock)
@@ -391,6 +444,8 @@ class Mowa:
         t0 = self.lacznie_probek / self.glos.CZESTOTLIWOSC
         self.lacznie_probek += len(probki)
         t1 = self.lacznie_probek / self.glos.CZESTOTLIWOSC
+        if self.tempo is not None:
+            self.tempo.przyszlo(t1)
 
         self.kolejka_ai.put(probki)
         if self.rura_wyj_sciezka:
@@ -503,6 +558,8 @@ class Mowa:
                     if self.anulowano or self.blad is not None:
                         return
                     t0, t1, blok = self.bufor_wyj.popleft()
+                    # po koncu analizy (koniec strumienia albo Stop) reszte oddajemy od razu
+                    tempo = self.tempo if not self.ai_zakonczone else None
                     lokalne = [
                         {
                             "start_sec": p["start_sec"] - t0,
@@ -516,8 +573,19 @@ class Mowa:
                 ocenzurowany = AudioCensorEngine.mute_pcm(
                     blok, lokalne, sample_rate=self.glos.CZESTOTLIWOSC, mode="beep"
                 )
-                plik.write(ocenzurowany.tobytes())
-                plik.flush()
+                if tempo is None:
+                    plik.write(ocenzurowany.tobytes())
+                    plik.flush()
+                    continue
+                # na zywo: po KAWALEK_WYJSCIA_S, kazdy o swojej porze
+                tempo.gotowy(t0)
+                krok = max(1, int(KAWALEK_WYJSCIA_S * self.glos.CZESTOTLIWOSC))
+                for poczatek in range(0, len(ocenzurowany), krok):
+                    if self.anulowano:
+                        return
+                    tempo.czekaj(t0 + poczatek / self.glos.CZESTOTLIWOSC)
+                    plik.write(ocenzurowany[poczatek:poczatek + krok].tobytes())
+                    plik.flush()
         except Exception as blad:
             if not self.anulowano:
                 self._ustaw_blad(blad)
@@ -553,6 +621,9 @@ class Mowa:
             if self.blad is not None:
                 raise self.blad
             przedzialy = self.glos.polacz_przedzialy(self.surowe_przedzialy)
+        if self.tempo is not None:
+            log.info("Mowa: dzwiek na zywo z opoznieniem %.1f s (podnoszone %d razy)",
+                     self.tempo.opoznienie_s, self.tempo.zwiekszenia)
 
         if self.plik_wyniku:
             with open(self.plik_wyniku, "w", encoding="utf-8") as plik:
@@ -603,6 +674,7 @@ def main():
     parser.add_argument("--poltony", type=float, default=0.0)
     parser.add_argument("--opoznienie-s", type=float, default=6.0)
     parser.add_argument("--rura-audio-wyj", default=None)
+    parser.add_argument("--na-zywo", action="store_true")
     argumenty = parser.parse_args()
     logging.basicConfig(level=logging.INFO, stream=sys.stderr,
                         format=f"%(asctime)s [{argumenty.rola}] %(levelname)s %(message)s")
