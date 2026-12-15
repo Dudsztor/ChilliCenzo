@@ -607,6 +607,25 @@ def test_reguly_liczby():
     assert reguly.znajdz_liczby(slowa("mam 0 3 1 koty 2 i 3 2024 4 rok 5")) == []
 
 
+# mniejszy wynik o tych samych proporcjach zmniejsza juz producent, inny zostaje dla kodera
+def test_zmniejszanie_w_producencie():
+    assert uruchom.czy_zmniejszyc_w_producencie(3840, 2160, (1920, 1080))
+    assert not uruchom.czy_zmniejszyc_w_producencie(1920, 1080, (3840, 2160))  # powiekszanie
+    assert not uruchom.czy_zmniejszyc_w_producencie(1080, 1920, (1280, 720))  # film pionowy
+    assert not uruchom.czy_zmniejszyc_w_producencie(1920, 1080, (1920, 1080))  # ten sam rozmiar
+
+
+# numer mowiony slowami (tak go Whisper czasem zapisuje, tez z bledami) i dyktowany po jednej cyfrze
+def test_reguly_liczby_slowami():
+    znalezione = reguly.znajdz_liczby(slowa("tak 0 Sześć 1 siedem, 2 dwadześć. 3 Nie 4"))
+    assert [(p["start_sec"], p["end_sec"]) for p in znalezione] == [(1, 3.1)]
+    znalezione = reguly.znajdz_liczby(slowa("to 0 jest 1 2 2 7 3 1 4 dobrze 5"))
+    assert [(p["start_sec"], p["end_sec"]) for p in znalezione] == [(2, 4.1)]
+    # "osiedle" to nie "osiem", a dwie liczby slowami w zwyklym zdaniu zostaja
+    assert reguly.cyfry_slowne("osiedle") == 0
+    assert reguly.znajdz_liczby(slowa("mam 0 dwa 1 albo 2 trzy 3 koty 4")) == []
+
+
 def test_reguly_mail_i_imie():
     maile = reguly.znajdz_maile(slowa("mój 0 mail 1 to 2 ziemniak 3 małpa 4 gmail 5 .com 6 i 7 tyle 8"))
     assert maile and min(p["start_sec"] for p in maile) == 2

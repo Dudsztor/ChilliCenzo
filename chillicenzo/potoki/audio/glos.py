@@ -40,7 +40,10 @@ def pobierz_watki_audio(watki=None):
 # margines wyciszenia z kazdej strony (sekundy), bo czasy slow z Whispera sa przyblizone
 MARGINES = 0.25
 # domyslna zakladka miedzy chunkami w trybie strumieniowym (sekundy)
-DOMYSLNA_ZAKLADKA = 0.75
+# 2 s zamiast 0,75: Whisper potrafi pominac mowe na samym koncu kawalka (dyktowany numer na granicy
+# kawalkow zniknal w calosci), a z dluzsza zakladka nastepny kawalek slyszy ja jeszcze raz w calosci;
+# Whisper liczy kawalek 5 s w ok. 0,3 s, wiec dluzsze okno (7 s) kosztuje niewiele
+DOMYSLNA_ZAKLADKA = 2.0
 # domyslny tryb maskowania danych osobowych w dzwieku ("beep" = ton 1 kHz, "silence" = cisza)
 DOMYSLNY_TRYB_CENZURY = "beep"
 CZESTOTLIWOSC_BEEPA = 1000
@@ -298,7 +301,8 @@ def wykryj_w_kawalku(silnik, probki, start_sec, stream_id="default", overlap_sec
     except RuntimeError as blad:
         raise BrakModeluMowy(str(blad))
 
-    slowa = [s for s in slowa if s.end > state.processed_up_to_sec]
+    # dane osobowe szukamy we wszystkich slowach okna, tez z zakladki: slowa przed liczba
+    # ("numer", "telefon") sa podpowiedzia, a przedzialy znalezione dwa razy i tak sie polacza
     state.processed_up_to_sec = max(state.processed_up_to_sec, chunk_end_sec - overlap_sec)
     log.debug("Chunk %.2f-%.2f s: slow=%d, transkrypcja %.2f s",
               start_sec, chunk_end_sec, len(slowa), time.time() - start)
