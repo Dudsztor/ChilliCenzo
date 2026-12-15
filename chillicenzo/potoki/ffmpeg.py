@@ -181,8 +181,9 @@ def odczytaj_fps(tekst, domyslna=25.0):
 # czy przez rure mozna wysylac klatki w formacie yuv420p (wymaga parzystej szerokosci i wysokosci)
 # yuv420p to polowa danych bgr24, a zamiana kolorow w OpenCV dziala na wielu rdzeniach,
 # ffmpeg robi ja na jednym i przy 4K to bylo najwolniejsze miejsce (19 kl/s zamiast 50)
-# dekodowanie na karcie graficznej (-hwaccel d3d11va) sprawdzalismy: na RTX spowalnia modele twarzy
-# i tekstu liczone na tej samej karcie, a na Radeonie nie dawalo pewnego zysku, wiec dekoduje procesor
+# dekodowanie na karcie graficznej (-hwaccel d3d11va) sprawdzalismy tutaj (1080p): na RTX spowalnia modele
+# twarzy i tekstu liczone na tej samej karcie, a na Radeonie nie dawalo pewnego zysku, wiec tu dekoduje procesor
+# (potok brokera dekoduje inaczej, patrz DEKODOWANIE w broker/uruchom.py: 4K H.265 procesor nie nadazal)
 def czy_yuv(szerokosc, wysokosc):
     return szerokosc % 2 == 0 and wysokosc % 2 == 0
 

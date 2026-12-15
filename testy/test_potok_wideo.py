@@ -810,7 +810,7 @@ def test_konfiguracja_gpu_i_watkow(monkeypatch):
     zapisane_gpu = []
 
     class UdanyFaceEngine:
-        def __init__(self, gpu_device_id=0):
+        def __init__(self, gpu_device_id=0, detect_interval=2):
             zapisane_gpu.append(gpu_device_id)
             self.det_model = UdanyModel()
             self.rec_model = UdanyModel()
