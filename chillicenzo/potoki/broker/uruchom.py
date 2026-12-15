@@ -9,6 +9,7 @@
 # jak cokolwiek sie nie uda, zabijamy wszystkie procesy i zadanie konczy sie bledem (bez wyniku)
 
 import _winapi
+import ctypes
 import json
 import logging
 import os
@@ -23,6 +24,7 @@ import time
 import uuid
 from pathlib import Path
 
+from chillicenzo.logi import ukryj_haslo
 from chillicenzo.potoki import ffmpeg
 
 log = logging.getLogger(__name__)
@@ -37,6 +39,11 @@ FOLDER_PROJEKTU = FOLDER.parents[2]
 MAKS_FPS = 30
 # ile procesow pikselizuje klatki (to szybkie, dwa w zupelnosci wystarczaja)
 CENZORZY = 2
+# dlugosc kawalka mowy dla Whispera (s): w trybie na zywo krotszy, bo widz czeka na caly kawalek
+# (z zakladka 0,75 s opoznienie dzwieku ok. 4-5 s zamiast 6-8 s; Whisper liczy ok. 10x szybciej niz czas
+# rzeczywisty, wiec ma zapas)
+CHUNK_S = 5.0
+CHUNK_S_NA_ZYWO = 3.0
 # gcc z MSYS2, jak nie ma go w PATH
 GCC_MSYS = Path("C:/msys64/ucrt64/bin/gcc.exe")
 # bez okienek konsoli dla procesow
@@ -50,8 +57,40 @@ DEKODOWANIE = os.environ.get("CHILLICENZO_DEKODOWANIE", "d3d11va")
 ATRAPY = ""
 
 
+# po zatrzymaniu strumienia tyle sekund czekamy, az potok dokonczy kolejke i zapisze wynik
+LIMIT_DOKONCZENIA_S = 30
+
+
 class BladBrokera(Exception):
     pass
+
+
+# uzytkownik zatrzymal zadanie, zanim cokolwiek powstalo (np. jeszcze w trakcie wczytywania modeli)
+class Zatrzymano(BladBrokera):
+    pass
+
+
+# nazwane zdarzenie Windows do zatrzymania producenta (patrz --stop w producent.c)
+class ZdarzenieStopu:
+    def __init__(self, id_zadania):
+        self.nazwa = f"Local\\chillicenzo_stop_{id_zadania}"
+        self.kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel32.CreateEventW.restype = ctypes.c_void_p
+        self.kernel32.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p]
+        self.kernel32.SetEvent.argtypes = [ctypes.c_void_p]
+        self.kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        # reczne (zostaje zapalone), na poczatku zgaszone
+        self.uchwyt = self.kernel32.CreateEventW(None, True, False, self.nazwa)
+        if not self.uchwyt:
+            raise BladBrokera("Nie udało się utworzyć zdarzenia zatrzymania.")
+
+    def zapal(self):
+        self.kernel32.SetEvent(self.uchwyt)
+
+    def zamknij(self):
+        if self.uchwyt:
+            self.kernel32.CloseHandle(self.uchwyt)
+            self.uchwyt = None
 
 
 # ---------- kompilacja programow w C ----------
@@ -145,6 +184,8 @@ class Procesy:
             tekst = (self.folder_logow / f"{nazwa}.log").read_text(encoding="utf-8", errors="replace").strip()
             if not tekst:
                 continue
+            # ffmpeg w bledach podaje adres zrodla, a ten moze miec haslo
+            tekst = ukryj_haslo(tekst)
             log.info("Log procesu %s:\n%s", nazwa, tekst[-4000:])
             for linijka in tekst.splitlines():
                 if linijka.startswith("BLAD: "):
@@ -190,12 +231,17 @@ def czy_zmniejszyc_w_producencie(szer, wys, docelowa):
 # to samo co dawniej przetworz_film, tylko przez brokera
 # wejscie, sciezka_dzwieku (osobny MP3 albo None) i zdjecia_reportera to zwykle (odszyfrowane) pliki
 # rtsp_url = opcjonalny bezposredni strumien RTSP zamiast pliku wejscie
-# wyjscie_rtsp = opcjonalny cel strumieniowy RTSP zamiast pliku wyjscie
+# wyjscie_rtsp = cel strumieniowy RTSP (tryb na zywo): z plikiem wyjscie wynik idzie naraz na serwer i do pliku
+#                (fragmentowany MP4, dzwiek AAC), a plik z dysku (wejscie) nadajemy w tempie rzeczywistym
 # postep = funkcja z procentem (0-100)
+# stan = funkcja ze slownikiem, wolana co sekunde w trakcie pracy: {"opoznienie_s", "opoznienie_maks_s"}
+#        (ile sekund klatki spedzaja w potoku: od odebrania ze zrodla do oddania koderowi)
+# zatrzymaj = threading.Event: po zapaleniu zrodlo sie konczy, a potok dokancza to, co juz ma (wynik jest
+#             kompletny); przed startem strumienia (wczytywanie modeli) konczymy od razu wyjatkiem Zatrzymano
 # zwraca slownik ze statystykami
 def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=None, sciezka_dzwieku=None,
-                   rtsp_url=None, wyjscie_rtsp=None, gpu_id=None, chunk_s=5.0, watki_audio=None,
-                   opoznienie_s=6.0, czas_rtsp=None, info_strumienia=None):
+                   rtsp_url=None, wyjscie_rtsp=None, gpu_id=None, chunk_s=None, watki_audio=None,
+                   opoznienie_s=6.0, czas_rtsp=None, info_strumienia=None, stan=None, zatrzymaj=None):
     zbuduj_programy()
     if wejscie is None and rtsp_url is None:
         raise BladBrokera("Podaj plik wejściowy albo adres RTSP.")
@@ -238,14 +284,22 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
     bez_dolaczania = z_mowa or (wyjscie_rtsp is not None)
     plik_obrazu = (wyjscie.with_name(wyjscie.stem + "_obraz" + wyjscie.suffix)
                    if (not bez_dolaczania and wyjscie is not None) else None)
-    opcje_wyjscia = (["-f", "rtsp", "-rtsp_transport", "tcp", str(wyjscie_rtsp)]
-                     if wyjscie_rtsp is not None else [str(wyjscie)])
-    log.info("Broker: film %dx%d, %.2f kl/s, klatek ~%s, RTSP %s, twarze=%s, tekst=%s, mowa=%s",
+    na_zywo = wyjscie_rtsp is not None
+    if chunk_s is None:
+        chunk_s = CHUNK_S_NA_ZYWO if na_zywo else CHUNK_S
+    opcje_wyjscia = ffmpeg.opcje_wyjscia(wyjscie, wyjscie_rtsp)
+    kodek_audio = ffmpeg.KODEK_AUDIO_NA_ZYWO if na_zywo else ffmpeg.KODEK_AUDIO
+    log.info("Broker: film %dx%d, %.2f kl/s, klatek ~%s, RTSP %s, wyjscie RTSP %s, twarze=%s, tekst=%s, mowa=%s",
              szer, wys, fps, wszystkie_klatki if wszystkie_klatki is not None else "live",
-             rtsp_url or f"port {port}", ustawienia.rozmazuj_twarze, ustawienia.rozmazuj_tekst, z_mowa)
+             ukryj_haslo(rtsp_url) if rtsp_url else f"port {port}",
+             ukryj_haslo(wyjscie_rtsp) if wyjscie_rtsp else "-",
+             ustawienia.rozmazuj_twarze, ustawienia.rozmazuj_tekst, z_mowa)
 
     procesy = Procesy(folder_roboczy)
     start = time.time()
+    stop = ZdarzenieStopu(id_zadania)
+    wystartowal = False   # broker wyslal START (modele gotowe, zrodlo nadaje)
+    czas_stopu = None     # kiedy zapalilismy zdarzenie zatrzymania
     try:
         # 1. broker (tworzy pamiec wspolna i rure, wiec startuje pierwszy)
         broker = procesy.uruchom("broker", [
@@ -272,6 +326,8 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
             wspolne += ["--gpu-id", str(gpu_id)]
         if ATRAPY:
             wspolne += ["--atrapy", ATRAPY]
+        if na_zywo:
+            wspolne += ["--na-zywo"]
         srodowisko = dict(os.environ, PYTHONIOENCODING="utf-8")
         if ustawienia.rozmazuj_twarze:
             polecenie = wspolne + ["--rola", "twarze"]
@@ -300,9 +356,12 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
                  "-s", f"{szer}x{wys}", "-r", f"{fps:.3f}", "-i", "pipe:0", "-map", "0:v:0"]
         if skaluj_w_koderze:
             koder += ["-vf", f"scale={ustawienia.rozdzielczosc_wyjscia[0]}:{ustawienia.rozdzielczosc_wyjscia[1]}"]
-            koder += ffmpeg.opcje_kodera(*ustawienia.rozdzielczosc_wyjscia)
+            opcje_kodera = ffmpeg.opcje_kodera(*ustawienia.rozdzielczosc_wyjscia)
         else:
-            koder += ffmpeg.opcje_kodera(szer, wys)
+            opcje_kodera = ffmpeg.opcje_kodera(szer, wys)
+        koder += opcje_kodera
+        if na_zywo:
+            koder += ffmpeg.opcje_na_zywo(fps, opcje_kodera)
         koder += ["-pix_fmt", "yuv420p"]
         if z_mowa:
             koder += ["-f", "matroska", "pipe:1"]
@@ -316,7 +375,7 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
                 "-f", "f32le", "-ar", "16000", "-ac", "1", "-i", rura_audio,
                 "-map", "0:v:0", "-map", "1:a:0",
                 "-c:v", "copy",
-                *ffmpeg.KODEK_AUDIO,
+                *kodek_audio,
             ]
             if dlugosc is not None:
                 muxer += ["-t", f"{dlugosc:.3f}"]
@@ -372,13 +431,16 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
         # 6. producent: zaczyna strumien RTSP, jak broker powie, ze wszyscy sa gotowi
         producent = [program("producent"), "--id", id_zadania,
                      "--szerokosc", str(szer), "--wysokosc", str(wys), "--fps", f"{fps:.3f}",
-                     "--audio", "1" if z_mowa else "0", "--port", str(port), "--dekodowanie", DEKODOWANIE]
+                     "--audio", "1" if z_mowa else "0", "--port", str(port), "--dekodowanie", DEKODOWANIE,
+                     "--stop", stop.nazwa]
         if rtsp_url is not None:
             producent += ["--rtsp-url", str(rtsp_url)]
             if czas_rtsp is not None:
                 producent += ["--dlugosc", f"{czas_rtsp:.3f}"]
         else:
             producent += ["--film", str(wejscie), "--obrot", str(obrot)]
+            if na_zywo:
+                producent += ["--tempo-rzeczywiste", "1"]
             if sciezka_dzwieku is not None:
                 producent += ["--dzwiek", str(sciezka_dzwieku), "--dlugosc", f"{dlugosc:.3f}"]
         procesy.uruchom("producent", producent)
@@ -392,7 +454,23 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
                 linijka = ""
             if linijka is None:
                 break  # broker skonczyl
-            if linijka.startswith("POSTEP "):
+            # zatrzymanie: przed startem od razu konczymy, po starcie zrodlo konczy sie normalnie
+            if zatrzymaj is not None and zatrzymaj.is_set() and czas_stopu is None:
+                if not wystartowal:
+                    raise Zatrzymano("Zatrzymano przed rozpoczęciem strumienia.")
+                log.info("Broker: zatrzymanie, dokanczamy to, co jest w potoku")
+                stop.zapal()
+                czas_stopu = time.time()
+            if czas_stopu is not None and time.time() - czas_stopu > LIMIT_DOKONCZENIA_S:
+                raise BladBrokera(f"Potok nie zakończył pracy w ciągu {LIMIT_DOKONCZENIA_S} s od zatrzymania.")
+            if linijka.startswith("START"):
+                wystartowal = True
+                log.info("Broker: %s", linijka)
+            elif linijka.startswith("OPOZNIENIE "):
+                czesci = linijka.split()
+                if stan is not None and len(czesci) == 3:
+                    stan({"opoznienie_s": int(czesci[1]) / 1000, "opoznienie_maks_s": int(czesci[2]) / 1000})
+            elif linijka.startswith("POSTEP "):
                 if wszystkie_klatki is not None and postep is not None:
                     procent = min(98, int(linijka.split()[1]) * 100 // wszystkie_klatki)
                     if procent != ostatni_procent:
@@ -429,6 +507,11 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
         opis = procesy.zbierz_logi()
         if wyjscie is not None:
             wyjscie.unlink(missing_ok=True)
+        if isinstance(blad, Zatrzymano):
+            raise
+        # blad po prosbie o zatrzymanie (np. zatrzymano przed pierwsza klatka) to tez zatrzymanie
+        if zatrzymaj is not None and zatrzymaj.is_set() and isinstance(blad, BladBrokera):
+            raise Zatrzymano(ukryj_haslo(opis or str(blad))) from blad
         if isinstance(blad, BladBrokera) and opis:
             # opis bledu z procesu z modelem jest bardziej zrozumialy niz "proces zglosil blad"
             raise BladBrokera(opis) from blad
@@ -436,6 +519,7 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
     else:
         procesy.zbierz_logi()
     finally:
+        stop.zamknij()
         procesy.zamknij_logi()
         if plik_obrazu is not None:
             plik_obrazu.unlink(missing_ok=True)
@@ -451,4 +535,8 @@ def przetworz_film(wejscie, wyjscie, ustawienia, zdjecia_reportera=(), postep=No
         "usuniete_slowa": sum(p.get("slowa", 0) for p in przedzialy),
         "wyciszone": [f"{p['entity_type']} {p['start_sec']:.1f}-{p['end_sec']:.1f} s" for p in przedzialy],
         "czasy_ms": statystyki.get("czasy_ms", {}),
+        "opoznienie_srednie_s": statystyki.get("opoznienie_ms", {}).get("srednio", 0) / 1000,
+        "opoznienie_maks_s": statystyki.get("opoznienie_ms", {}).get("maks", 0) / 1000,
+        "zatrzymano": bool(statystyki.get("zatrzymano")),
+        "zrodlo_przerwane": bool(statystyki.get("zrodlo_przerwane")),
     }

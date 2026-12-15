@@ -41,6 +41,8 @@ WIAD_BLAD = 13
 
 FLAGA_DZWIEK = 1
 FLAGA_CALA_KLATKA = 2
+FLAGA_ZRODLO_PRZERWANE = 4
+FLAGA_ZATRZYMANO = 8
 
 
 class Ramka(ctypes.Structure):
@@ -78,6 +80,7 @@ class NaglowekMiejsca(ctypes.Structure):
         ("wysokosc", ctypes.c_uint32),
         ("dlugosc_obrazu", ctypes.c_uint32),
         ("dlugosc_dzwieku", ctypes.c_uint32),
+        ("czas_wejscia_us", ctypes.c_uint64),
     ]
 
 
@@ -150,12 +153,35 @@ def wiadomosc(rodzaj, rola, miejsce=0, nr=0, czas_us=0, dodatkowe1=0):
     return w
 
 
+# za duzo ramek (np. kartka pelna napisow): laczymy sasiednie, az zmieszcza sie w wiadomosci
+# (to samo robi polacz_ramki w broker.c dla twarzy i tekstu razem)
+# zamiast zamazywac cala klatke: pojedyncze klatki zamazane w calosci migaja widzowi (WCAG 2.3.1)
+# zawsze laczymy pare, ktorej wspolny prostokat dodaje najmniej powierzchni (nakladajace sie najpierw),
+# polaczona ramka obejmuje obie razem z zapasem i ma wieksza z kratek, wiec nic nie zostaje odsloniete
+def polacz_ramki(ramki, maks=MAKS_RAMEK):
+    if len(ramki) <= maks:
+        return list(ramki)
+    p = np.array([[max(0, int(x1) - int(z)), max(0, int(y1) - int(z)), int(x2) + int(z), int(y2) + int(z)]
+                  for x1, y1, x2, y2, _, z in ramki], np.float64)
+    kratki = [int(r[4]) for r in ramki]
+    while len(p) > maks:
+        pole = (p[:, 2] - p[:, 0]) * (p[:, 3] - p[:, 1])
+        szer = np.maximum(p[:, None, 2], p[None, :, 2]) - np.minimum(p[:, None, 0], p[None, :, 0])
+        wys = np.maximum(p[:, None, 3], p[None, :, 3]) - np.minimum(p[:, None, 1], p[None, :, 1])
+        koszt = szer * wys - pole[:, None] - pole[None, :]
+        np.fill_diagonal(koszt, np.inf)
+        i, j = np.unravel_index(int(np.argmin(koszt)), koszt.shape)
+        p[i] = [min(p[i, 0], p[j, 0]), min(p[i, 1], p[j, 1]), max(p[i, 2], p[j, 2]), max(p[i, 3], p[j, 3])]
+        kratki[i] = max(kratki[i], kratki[j])
+        p = np.delete(p, j, axis=0)
+        del kratki[j]
+    return [(int(x1), int(y1), int(x2), int(y2), k, 0) for (x1, y1, x2, y2), k in zip(p, kratki)]
+
+
 # ramki do zamazania w wiadomosci
-# ramki = lista (x1, y1, x2, y2, kratka, zapas); jak sie nie mieszcza, zamazujemy cala klatke
+# ramki = lista (x1, y1, x2, y2, kratka, zapas); jak sie nie mieszcza, laczymy sasiednie (polacz_ramki)
 def dodaj_ramki(w, ramki):
-    if len(ramki) > MAKS_RAMEK:
-        w.flagi |= FLAGA_CALA_KLATKA
-        ramki = ramki[:MAKS_RAMEK]
+    ramki = polacz_ramki(ramki)
     for i, (x1, y1, x2, y2, kratka, zapas) in enumerate(ramki):
         x1 = max(0, int(x1))
         y1 = max(0, int(y1))

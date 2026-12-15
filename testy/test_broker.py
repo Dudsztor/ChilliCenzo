@@ -42,6 +42,71 @@ def test_rozmiar_wiadomosci():
     assert wspolne.ctypes.sizeof(wspolne.NaglowekMiejsca) <= wspolne.NAGLOWEK
 
 
+# siatka 10 x 10 malych ramek (np. kartka pelna napisow) z dwoma grupami: zamiast calej klatki
+def ramki_siatki():
+    ramki = []
+    for i in range(100):
+        x0 = 20 + (i % 10) * 30 + (1000 if i >= 50 else 0)
+        y0 = 20 + (i // 10 % 5) * 20
+        ramki.append((x0, y0, x0 + 20, y0 + 10, 4 + i % 3, 2))
+    return ramki
+
+
+def obrys(r):
+    x1, y1, x2, y2, _, z = r
+    return max(0, x1 - z), max(0, y1 - z), x2 + z, y2 + z
+
+
+def sprawdz_polaczone(ramki, polaczone, maks):
+    assert len(polaczone) <= maks
+    for r in ramki:  # kazda ramka (z zapasem) dalej cala zamazana, co najmniej tak gruba kratka
+        x0, y0, x1, y1 = obrys(r)
+        assert any(p[0] <= x0 and p[1] <= y0 and p[2] >= x1 and p[3] >= y1 and q[4] >= r[4]
+                   for q in polaczone for p in [obrys(q)])
+    # dwie grupy daleko od siebie nie zlaly sie w jedna ramke na cala szerokosc
+    assert max(q[2] - q[0] for q in polaczone) < 1000
+
+
+# za duzo ramek: laczymy sasiednie zamiast zamazywac cala klatke (migniecia, WCAG 2.3.1)
+def test_polacz_ramki():
+    ramki = ramki_siatki()
+    polaczone = wspolne.polacz_ramki(ramki)
+    sprawdz_polaczone(ramki, polaczone, wspolne.MAKS_RAMEK)
+    assert wspolne.polacz_ramki(ramki[:10]) == ramki[:10]  # malo ramek: bez zmian
+    w = wspolne.wiadomosc(wspolne.WIAD_WYNIK, wspolne.ROLA_TEKST, 0, 0)
+    wspolne.dodaj_ramki(w, ramki)
+    assert w.ile_ramek <= wspolne.MAKS_RAMEK and not (w.flagi & wspolne.FLAGA_CALA_KLATKA)
+
+
+# to samo w broker.c (twarze i tekst razem ponad MAKS_RAMEK): broker.c skompilowany z malym programem testowym
+def test_polacz_ramki_w_brokerze(tmp_path):
+    ramki = ramki_siatki()
+    zrodlo = tmp_path / "test.c"
+    tablica = ",".join("{%d,%d,%d,%d,%d,%d}" % (x1, y1, x2 - x1, y2 - y1, k, z) for x1, y1, x2, y2, k, z in ramki)
+    zrodlo.write_text(f"""
+#define main main_brokera
+#include "{(uruchom.FOLDER / 'broker.c').as_posix()}"
+#undef main
+int main(void) {{
+    StanMiejsca s = {{0}};
+    Ramka r[] = {{{tablica}}};
+    memcpy(s.ramki, r, sizeof(r));
+    s.ile_ramek = {len(ramki)};
+    polacz_ramki(s.ramki, &s.ile_ramek, MAKS_RAMEK);
+    for (uint32_t i = 0; i < s.ile_ramek; ++i) {{
+        Ramka *q = &s.ramki[i];
+        printf("%u %u %u %u %u %u\\n", q->x, q->y, q->x + q->szer, q->y + q->wys, q->kratka, q->zapas);
+    }}
+    return 0;
+}}
+""", encoding="utf-8")
+    program = tmp_path / "test.exe"
+    subprocess.run([uruchom.gcc(), "-O2", "-o", str(program), str(zrodlo)], check=True)
+    wynik = subprocess.run([str(program)], capture_output=True, text=True, check=True).stdout
+    polaczone = [tuple(int(x) for x in linia.split()) for linia in wynik.splitlines()]
+    sprawdz_polaczone(ramki, polaczone, wspolne.MAKS_RAMEK)
+
+
 # caly film przez brokera: tyle samo klatek, twarz i napis zamazane, reszta nie, dzwiek z wyciszeniem
 def test_caly_film(tmp_path):
     wejscie = film_z_szumem(tmp_path / "wej.mp4", dzwiek=True)
@@ -351,3 +416,170 @@ def test_dlugi_hd_bez_zakleszczenia(tmp_path):
 
     assert abs(dominujaca_hz(0.25, 0.45) - 1000) < 30
     assert abs(dominujaca_hz(6.0, 8.0) - 554) < 20
+
+
+# ---------- tryb na zywo, etap 1: opoznienie, zatrzymanie, zerwane zrodlo ----------
+
+# lokalny serwer RTSP z tests/rtsp_feeder.c, ktory w petli nadaje 8-sekundowy film (strumien bez konca)
+@pytest.fixture
+def strumien_rtsp(tmp_path):
+    import time
+    from pathlib import Path
+
+    feeder_c = Path(__file__).resolve().parents[1] / "tests" / "rtsp_feeder.c"
+    if not feeder_c.exists():
+        pytest.skip("brak tests/rtsp_feeder.c")
+    feeder_exe = tmp_path / "rtsp_feeder.exe"
+    subprocess.run([uruchom.gcc(), "-O2", "-o", str(feeder_exe), str(feeder_c), "-lws2_32"], check=True)
+    film = tmp_path / "zrodlo.mp4"
+    subprocess.run([
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "lavfi", "-i", "testsrc=size=320x240:rate=10:duration=8",
+        "-f", "lavfi", "-i", "sine=f=440:duration=8",
+        "-c:v", "libx264", "-g", "5", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-ar", "16000", "-ac", "1", str(film),
+    ], check=True)
+    port = uruchom.wolny_port()
+    feeder = subprocess.Popen(
+        [str(feeder_exe), "--input", str(film), "--port", str(port), "--path", "live", "--loop", "1"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    time.sleep(1.0)
+    try:
+        yield f"rtsp://127.0.0.1:{port}/live", feeder
+    finally:
+        feeder.kill()
+        feeder.wait(timeout=5)
+
+
+# przetworz_film w osobnym watku (strumien bez konca konczy dopiero zatrzymanie albo zerwanie zrodla)
+def przetworz_w_tle(rtsp_url, wyjscie, **opcje):
+    import threading
+
+    wynik = {}
+
+    def praca():
+        try:
+            wynik["statystyki"] = uruchom.przetworz_film(
+                None, wyjscie, UstawieniaZadania(), rtsp_url=rtsp_url, chunk_s=2.0, opoznienie_s=3.0,
+                info_strumienia=(320, 240, 10.0, True), **opcje)
+        except BaseException as blad:
+            wynik["blad"] = blad
+
+    watek = threading.Thread(target=praca, daemon=True)
+    watek.start()
+    return watek, wynik
+
+
+def czekaj_az(warunek, limit_s):
+    import time
+
+    koniec = time.time() + limit_s
+    while time.time() < koniec:
+        if warunek():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+# Stop w trakcie strumienia: potok dokancza kolejke, wynik jest kompletny, a co sekunde szlo opoznienie
+def test_zatrzymanie_strumienia(tmp_path, strumien_rtsp):
+    import threading
+    import time
+
+    rtsp_url, _ = strumien_rtsp
+    wyjscie = tmp_path / "wyj.mp4"
+    zatrzymaj = threading.Event()
+    stany = []
+    watek, wynik = przetworz_w_tle(rtsp_url, wyjscie, stan=stany.append, zatrzymaj=zatrzymaj)
+
+    # kilka sekund strumienia (pierwszy pomiar opoznienia = strumien juz idzie)
+    assert czekaj_az(lambda: len(stany) >= 3 or not watek.is_alive(), 120), "brak pomiarow opoznienia"
+    assert watek.is_alive(), wynik.get("blad")
+    zatrzymaj.set()
+    poczatek = time.time()
+    watek.join(timeout=uruchom.LIMIT_DOKONCZENIA_S + 15)
+    assert not watek.is_alive(), "potok nie zakonczyl sie po zatrzymaniu"
+    assert "blad" not in wynik, wynik.get("blad")
+    assert time.time() - poczatek < uruchom.LIMIT_DOKONCZENIA_S
+
+    statystyki = wynik["statystyki"]
+    assert statystyki["zatrzymano"] and not statystyki["zrodlo_przerwane"]
+    assert statystyki["klatki"] >= 20
+    assert 0 < statystyki["opoznienie_maks_s"] < 15
+    assert all(0 <= s["opoznienie_s"] <= s["opoznienie_maks_s"] for s in stany)
+    # plik kompletny: da sie odczytac i ma tyle klatek, ile zapisal broker
+    assert odczytaj_film(wyjscie)["szerokosc"] == 320
+    klatki = sum(1 for _ in czytaj_klatki(wyjscie, 320, 240))
+    assert abs(klatki - statystyki["klatki"]) <= 1
+
+
+# Stop jeszcze przed startem strumienia (modele sie wczytuja): od razu wyjatek, bez wyniku i bez wiszacych procesow
+def test_zatrzymanie_przed_startem(tmp_path, strumien_rtsp):
+    import threading
+
+    rtsp_url, _ = strumien_rtsp
+    wyjscie = tmp_path / "wyj.mp4"
+    zatrzymaj = threading.Event()
+    zatrzymaj.set()
+    watek, wynik = przetworz_w_tle(rtsp_url, wyjscie, zatrzymaj=zatrzymaj)
+    watek.join(timeout=60)
+    assert not watek.is_alive()
+    assert isinstance(wynik.get("blad"), uruchom.Zatrzymano)
+    assert not wyjscie.exists()
+
+
+# zrodlo przestaje nadawac w trakcie: to, co przyszlo, jest ocenzurowane i zapisane (a nie blad zadania)
+def test_zerwane_zrodlo(tmp_path, strumien_rtsp):
+    import time
+
+    rtsp_url, feeder = strumien_rtsp
+    wyjscie = tmp_path / "wyj.mp4"
+    stany = []
+    watek, wynik = przetworz_w_tle(rtsp_url, wyjscie, stan=stany.append)
+    assert czekaj_az(lambda: len(stany) >= 3 or not watek.is_alive(), 120)
+    assert watek.is_alive(), wynik.get("blad")
+    feeder.kill()
+    poczatek = time.time()
+    watek.join(timeout=60)
+    assert not watek.is_alive()
+    assert "blad" not in wynik, wynik.get("blad")
+    # limit ciszy zrodla w producencie to 5 s, plus dokonczenie potoku
+    assert time.time() - poczatek < 25
+    statystyki = wynik["statystyki"]
+    assert statystyki["zrodlo_przerwane"] and not statystyki["zatrzymano"]
+    assert statystyki["klatki"] >= 20
+    assert odczytaj_film(wyjscie)["szerokosc"] == 320
+
+
+# zwykly plik tez ma statystyki opoznienia (czas klatki w potoku)
+def test_opoznienie_w_statystykach(tmp_path):
+    wejscie = film_z_szumem(tmp_path / "wej.mp4")
+    wynik = uruchom.przetworz_film(wejscie, tmp_path / "wyj.mp4", UstawieniaZadania(moduluj_glos=False))
+    assert 0 < wynik["opoznienie_maks_s"] < 15
+    assert 0 < wynik["opoznienie_srednie_s"] <= wynik["opoznienie_maks_s"]
+    assert not wynik["zatrzymano"] and not wynik["zrodlo_przerwane"]
+
+
+# zrodlo, ktore wisi (polaczenie otwarte, ale nic nie przychodzi): po limicie producenta (5 s) koniec zrodla
+def test_zawieszone_zrodlo(tmp_path, strumien_rtsp):
+    import ctypes
+    import time
+
+    rtsp_url, feeder = strumien_rtsp
+    wyjscie = tmp_path / "wyj.mp4"
+    stany = []
+    watek, wynik = przetworz_w_tle(rtsp_url, wyjscie, stan=stany.append)
+    assert czekaj_az(lambda: len(stany) >= 3 or not watek.is_alive(), 120)
+    assert watek.is_alive(), wynik.get("blad")
+    # zamrozony serwer: gniazdo zostaje otwarte, ale dane przestaja plynac
+    ntdll = ctypes.WinDLL("ntdll")
+    ntdll.NtSuspendProcess.argtypes = [ctypes.c_void_p]
+    ntdll.NtSuspendProcess(int(feeder._handle))
+    poczatek = time.time()
+    watek.join(timeout=60)
+    assert not watek.is_alive()
+    assert "blad" not in wynik, wynik.get("blad")
+    assert time.time() - poczatek < 25
+    assert wynik["statystyki"]["zrodlo_przerwane"]
+    assert odczytaj_film(wyjscie)["szerokosc"] == 320

@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QLabel, QMessageBox, QTabWidget, QVBoxLayout, QWid
 from chillicenzo.dane import magazyn
 from chillicenzo.gui.zakladka_archiwum import ZakladkaArchiwum
 from chillicenzo.gui.zakladka_do_akceptacji import ZakladkaDoAkceptacji
+from chillicenzo.gui.zakladka_na_zywo import ZakladkaNaZywo
 from chillicenzo.gui.zakladka_nowe_zadanie import ZakladkaNoweZadanie
 from chillicenzo.gui.zakladka_reporterzy import ZakladkaReporterzy
 from chillicenzo.gui.zakladka_statystyki import ZakladkaStatystyki
@@ -17,9 +18,10 @@ from chillicenzo.gui.zakladka_zadania import ZakladkaZadania
 from chillicenzo.kontrakty import ROLA_ADMIN, ROLA_ARCHIWUM
 
 # admin konfiguruje wszystko i widzi wszystkie zakladki, ale oryginalow w archiwum nie odtwarza
+# "Na zywo" (strumien bez akceptacji redaktora) tylko admin
 # konto "archiwum" widzi tylko archiwum i jako jedyne moze odtwarzac oryginaly
 ZAKLADKI_DLA_ROLI = {
-    ROLA_ADMIN: ["Zadania", "Nowe zadanie", "Do akceptacji", "Zaakceptowane", "Archiwum", "Reporterzy",
+    ROLA_ADMIN: ["Zadania", "Nowe zadanie", "Na żywo", "Do akceptacji", "Zaakceptowane", "Archiwum", "Reporterzy",
                  "Statystyki", "Ustawienia i retencja"],
     ROLA_ARCHIWUM: ["Archiwum"],
 }
@@ -51,6 +53,7 @@ class OknoGlowne(QWidget):
         self.zakladki.setAccessibleName("Zakładki aplikacji")
         self.zakladka_zadania = None
         self.zakladka_nowe_zadanie = None
+        self.zakladka_na_zywo = None
 
         for nazwa in zakladki_dla_roli(uzytkownik.rola):
             if nazwa == "Zadania":
@@ -59,6 +62,9 @@ class OknoGlowne(QWidget):
             elif nazwa == "Nowe zadanie":
                 self.zakladka_nowe_zadanie = ZakladkaNoweZadanie()
                 self.zakladki.addTab(self.zakladka_nowe_zadanie, nazwa)
+            elif nazwa == "Na żywo":
+                self.zakladka_na_zywo = ZakladkaNaZywo(uzytkownik)
+                self.zakladki.addTab(self.zakladka_na_zywo, nazwa)
             elif nazwa == "Do akceptacji":
                 self.zakladki.addTab(ZakladkaDoAkceptacji(uzytkownik), nazwa)
             elif nazwa == "Zaakceptowane":
@@ -118,6 +124,10 @@ class OknoGlowne(QWidget):
             event.ignore()
         elif self.zakladka_nowe_zadanie is not None and self.zakladka_nowe_zadanie.trwa_przetwarzanie():
             QMessageBox.information(self, "Trwa przetwarzanie", "Poczekaj, aż film się przetworzy.")
+            event.ignore()
+        elif self.zakladka_na_zywo is not None and self.zakladka_na_zywo.trwa_strumien():
+            QMessageBox.information(self, "Trwa strumień na żywo",
+                                    "Najpierw zatrzymaj strumień w zakładce „Na żywo”.")
             event.ignore()
         else:
             event.accept()

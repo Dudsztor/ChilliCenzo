@@ -14,6 +14,7 @@ from chillicenzo.gui.okno_glowne import OknoGlowne
 from chillicenzo.gui.okno_logowania import OknoLogowania
 from chillicenzo.potoki.audio.whisper_vulkan import przygotuj_vulkan_jesli_potrzeba
 from chillicenzo.potoki.broker.uruchom import zbuduj_programy
+from chillicenzo.potoki.serwer_rtsp import zatrzymaj_serwer
 
 # logi do pliku logi/chillicenzo.log
 ustaw_logi()
@@ -30,6 +31,8 @@ except magazyn.BladMagazynu:
     logging.getLogger("chillicenzo").exception("Nie udalo sie sprawdzic magazynu na starcie")
 
 app = QApplication(sys.argv)
+# lokalny serwer RTSP (tryb na zywo) konczymy razem z programem (po awarii zamknie go system, patrz serwer_rtsp)
+app.aboutToQuit.connect(zatrzymaj_serwer)
 
 # na razie atrapa: konta "admin" i "archiwum", dowolne haslo, kod 2FA 000000
 # jak bedzie prawdziwe logowanie, to podmieniamy tylko te linijke

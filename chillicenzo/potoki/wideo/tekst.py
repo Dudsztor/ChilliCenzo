@@ -48,6 +48,10 @@ MIN_ZNAKOW = 2
 MAKS_BOK = 1920
 # ile klatek najwyzej czeka w kolejce na wynik wykrywania tekstu
 MAKS_KOLEJKA = 3 * CO_ILE_KLATEK + 2
+# tryb na zywo: ile wykryc moze naraz czekac na wynik; jak wiecej, kolejne wykrywanie pomijamy i bierzemy
+# ramki z poprzedniego (przesuniete za ruchem obrazu), zeby opoznienie nie roslo przy wolnym wykrywaniu
+# (np. 4K albo duzo tekstu: w 1080p wykrywanie zajmuje ok. 177 ms z 267 ms, ktore ma na 8 klatek)
+MAKS_ZALEGLYCH_WYKRYC = 2
 # ramka uznana za "te sama" co w poprzednim wykrywaniu, jak pokrywa sie przynajmniej w tyle (IoU)
 PROG_TEJ_SAMEJ = 0.5
 # albo jak ma podobny rozmiar (najwyzej tyle razy wieksza/mniejsza) i przesunela sie o mniej niz wysokosc
@@ -114,7 +118,7 @@ def zawiera(a, b):
 
 
 # bez powtorek i bez ramek lezacych w calosci w innych (wiadomosc do cenzora miesci MAKS_RAMEK ramek,
-# a jak ich jest wiecej, zamazujemy cala klatke)
+# a jak ich jest wiecej, laczymy sasiednie, patrz polacz_ramki)
 def uprosc_ramki(ramki):
     unikalne = []
     for r in ramki:
@@ -507,6 +511,20 @@ def kopia_do_tekstu(klatka):
     return mala, skala
 
 
+# ramka przesunieta z pozycji obrazu poczatek do koniec (laczne przesuniecia z RuchKamery),
+# z zapasem na niedokladnosc; predkosc = ruch obrazu w klatce docelowej (piksele na klatke)
+def przesun_ramke(ramka, poczatek, koniec, predkosc=0.0):
+    x1, y1, x2, y2 = ramka
+    dx, dy = koniec[0] - poczatek[0], koniec[1] - poczatek[1]
+    if dx == 0 and dy == 0 and predkosc == 0:
+        return [x1, y1, x2, y2]
+    # zapas od przesuniecia najwyzej MAKS_ZAPAS_WYSOKOSCI wysokosci napisu (inaczej przy dlugim szybkim
+    # przejezdzie tablica rozmazywalaby sie na pol kadru)
+    zapas = min(ZAPAS_PRZESUNIECIA * float(np.hypot(dx, dy)), MAKS_ZAPAS_WYSOKOSCI * max(1, y2 - y1))
+    zapas += ZAPAS_PREDKOSCI * predkosc
+    return [round(x1 + dx - zapas), round(y1 + dy - zapas), round(x2 + dx + zapas), round(y2 + dy + zapas)]
+
+
 # wykrywanie tekstu w osobnym watku, rownolegle z twarzami
 # klatki czekaja chwile w kolejce, az beda znane wyniki dwoch nastepnych wykryc,
 # wiec rozmazujemy tez tekst, ktory dopiero sie pojawia (ramki z wykryc przed i po klatce)
@@ -516,8 +534,11 @@ def kopia_do_tekstu(klatka):
 # ramki z wykryc przesuwamy razem z ruchem obrazu do kazdej klatki (patrz RuchKamery)
 class TekstWTle:
     # rozmiar = (szer, wys) pelnej klatki: ramki przesuniete poza kadr przycinamy (None = bez przycinania)
-    def __init__(self, detektor, rozmiar=None):
+    # na_zywo = nie czekamy na wolne wykrywanie (patrz MAKS_ZALEGLYCH_WYKRYC)
+    def __init__(self, detektor, rozmiar=None, na_zywo=False):
         self.detektor = detektor
+        self.na_zywo = na_zywo
+        self.pominiete_wykrycia = 0
         self.rozmiar = rozmiar
         self.pozycje = {}  # nr klatki -> laczne przesuniecie tresci od poczatku filmu (x, y)
         self.predkosci = {}  # nr klatki -> przesuniecie tresci wzgledem poprzedniej klatki (piksele)
@@ -544,8 +565,20 @@ class TekstWTle:
         self.pozycje[nr] = self.pozycja
         self.predkosci[nr] = float(np.hypot(dx, dy))
         if nr % CO_ILE_KLATEK == 0:
-            znalezione = self.watek.submit(self.znajdz, oryginal)
-            self.wykrycia[nr] = self.watek_odczytu.submit(self.wybierz, znalezione, oryginal, skala)
+            poprzednie = nr - CO_ILE_KLATEK
+            if (self.na_zywo and poprzednie in self.wykrycia
+                    and sum(not f.done() for f in self.wykrycia.values()) >= MAKS_ZALEGLYCH_WYKRYC):
+                # wykrywanie nie nadaza: ramki z poprzedniego wykrycia przesuniete do tej klatki
+                # (watek odczytu liczy po kolei, wiec poprzednie bedzie juz gotowe)
+                self.pominiete_wykrycia += 1
+                z_pozycji, do_pozycji = self.pozycje.get(poprzednie, self.pozycja), self.pozycja
+                predkosc = self.predkosci[nr]
+                wczesniejsze = self.wykrycia[poprzednie]
+                self.wykrycia[nr] = self.watek_odczytu.submit(
+                    lambda: [przesun_ramke(r, z_pozycji, do_pozycji, predkosc) for r in wczesniejsze.result()])
+            else:
+                znalezione = self.watek.submit(self.znajdz, oryginal)
+                self.wykrycia[nr] = self.watek_odczytu.submit(self.wybierz, znalezione, oryginal, skala)
         self.kolejka.append((nr, klatka))
         return self.gotowe(False)
 
@@ -622,17 +655,8 @@ class TekstWTle:
 
     # ramka z wykrycia na klatce z_nr przesunieta tak jak obraz do klatki do_nr, z zapasem na niedokladnosc
     def przenies(self, ramka, z_nr, do_nr):
-        x1, y1, x2, y2 = ramka
-        poczatek = self.pozycje.get(z_nr, self.pozycja)
-        koniec = self.pozycje.get(do_nr, self.pozycja)
-        dx, dy = koniec[0] - poczatek[0], koniec[1] - poczatek[1]
-        if dx == 0 and dy == 0 and self.predkosci.get(do_nr, 0.0) == 0:
-            return [x1, y1, x2, y2]
-        # zapas od przesuniecia najwyzej MAKS_ZAPAS_WYSOKOSCI wysokosci napisu (inaczej przy dlugim szybkim
-        # przejezdzie tablica rozmazywalaby sie na pol kadru)
-        zapas = min(ZAPAS_PRZESUNIECIA * float(np.hypot(dx, dy)), MAKS_ZAPAS_WYSOKOSCI * max(1, y2 - y1))
-        zapas += ZAPAS_PREDKOSCI * self.predkosci.get(do_nr, 0.0)
-        return [round(x1 + dx - zapas), round(y1 + dy - zapas), round(x2 + dx + zapas), round(y2 + dy + zapas)]
+        return przesun_ramke(ramka, self.pozycje.get(z_nr, self.pozycja), self.pozycje.get(do_nr, self.pozycja),
+                             self.predkosci.get(do_nr, 0.0))
 
     # napis widoczny w wykryciu przed klatka i po niej, ale w innym miejscu (rusza sie sam, np. jadace auto):
     # rozmazujemy cala droge miedzy tymi miejscami, bo w tej klatce jest gdzies pomiedzy

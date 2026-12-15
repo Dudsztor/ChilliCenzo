@@ -30,12 +30,15 @@ def app():
 def bez_prawdziwej_retencji(monkeypatch):
     monkeypatch.setattr(magazyn, "usun_stare", lambda: 0)
     monkeypatch.setattr(magazyn, "wczytaj_retencje", lambda: magazyn.DOMYSLNA_RETENCJA)
+    # zakladka "Na zywo" nie moze czytac prawdziwej listy strumieni (testy maja inny klucz szyfrowania)
+    monkeypatch.setattr(magazyn, "wczytaj_strumienie", lambda: [])
 
 
 # zeby testy nie czytaly prawdziwego folderu magazyn
 @pytest.fixture
 def pusty_magazyn(monkeypatch):
     monkeypatch.setattr(magazyn, "wczytaj_liste", lambda: [])
+    monkeypatch.setattr(magazyn, "wczytaj_strumienie", lambda: [])
     monkeypatch.setattr(reporterzy, "wczytaj_reporterow", lambda: [])
 
 
@@ -44,7 +47,7 @@ def pusty_magazyn(monkeypatch):
 # admin widzi wszystkie zakladki, konto "archiwum" tylko archiwum
 def test_zakladki_dla_roli():
     assert zakladki_dla_roli(ROLA_ADMIN) == [
-        "Zadania", "Nowe zadanie", "Do akceptacji", "Zaakceptowane", "Archiwum", "Reporterzy", "Statystyki",
+        "Zadania", "Nowe zadanie", "Na żywo", "Do akceptacji", "Zaakceptowane", "Archiwum", "Reporterzy", "Statystyki",
         "Ustawienia i retencja",
     ]
     assert zakladki_dla_roli(ROLA_ARCHIWUM) == ["Archiwum"]
@@ -327,3 +330,43 @@ def test_podglad_h265(app, tmp_path, monkeypatch):
     assert odczytaj_film(gotowe[0])["kodek"] == "h264"
     # zostaje tylko kopia do podgladu, odszyfrowany oryginal H.265 jest juz usuniety
     assert [p.name for p in (folder / magazyn.FOLDER_TYMCZASOWY).iterdir()] == [os.path.basename(gotowe[0])]
+
+
+# ---------- na zywo ----------
+
+# zakladka "Na zywo": kazde pole z nazwa dostepna, unikalne skroty, historia ze statusem tekstem
+def test_zakladka_na_zywo(app, monkeypatch):
+    from PySide6.QtWidgets import QAbstractButton, QComboBox, QDoubleSpinBox, QLineEdit
+    from chillicenzo.gui.zakladka_na_zywo import ZakladkaNaZywo
+
+    strumienie = [{"id": "a1", "nazwa": "RTSP kamera", "status": "ZAKONCZONY", "uruchomil": "admin",
+                   "start": "2026-12-04 10:00:00", "start_czas": 1.0, "czas_trwania": 75,
+                   "opoznienie_maks_s": 11.2, "wynik": "x.mp4", "zatrzymano": True}]
+    filmy = [{"nazwa": f"{status}.mp4", "plik": f"{status}.mp4", "status": status, "dodano": "2026-12-04 09:00"}
+             for status in ("OCZEKUJE", "DO_AKCEPTACJI", "ZAAKCEPTOWANY", "ODRZUCONY", "PRZETWARZANIE")]
+    monkeypatch.setattr(magazyn, "wczytaj_liste", lambda: filmy)
+    monkeypatch.setattr(reporterzy, "wczytaj_reporterow", lambda: [])
+    monkeypatch.setattr(magazyn, "wczytaj_strumienie", lambda: strumienie)
+    zakladka = ZakladkaNaZywo(Uzytkownik("1", "admin", ROLA_ADMIN))
+
+    # do wyboru tylko filmy bez ocenzurowanej wersji
+    assert [f["nazwa"] for f in zakladka.filmy] == ["OCZEKUJE.mp4", "ODRZUCONY.mp4"]
+
+    # pola bez widocznego tekstu maja nazwe dla czytnika ekranu
+    for pole in [p for typ in (QLineEdit, QComboBox, QDoubleSpinBox) for p in zakladka.findChildren(typ)
+                 if not p.objectName().startswith("qt_")]:  # bez wewnetrznych czesci Qt (np. pole w spinboxie)
+        assert pole.accessibleName(), pole
+    # skroty Alt+litera sie nie powtarzaja
+    skroty = [p.text().split("&")[1][0].lower() for p in zakladka.findChildren(QAbstractButton) if "&" in p.text()]
+    assert len(skroty) == len(set(skroty))
+    # historia: status i ocena opoznienia tekstem, nie tylko kolorem
+    assert zakladka.tabela.item(0, 1).text() == "zakończony"
+    assert zakladka.tabela.item(0, 4).text() == "0:01:15"
+    assert zakladka.tabela.item(0, 5).text() == "11.2 s (blisko limitu)"
+    assert zakladka.tabela.item(0, 6).text() == "zatrzymany"
+    # zly adres: komunikat przy polu, strumien nie startuje
+    zakladka.pole_adresu.setText("http://kamera")
+    monkeypatch.setattr("chillicenzo.gui.zakladka_na_zywo.QMessageBox.warning", lambda *a: None)
+    zakladka.start()
+    assert not zakladka.trwa_strumien()
+    assert "rtsp://" in zakladka.napis_zrodla.text()

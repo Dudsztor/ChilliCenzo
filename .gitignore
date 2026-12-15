@@ -36,3 +36,6 @@ chillicenzo/potoki/broker/bin/
 
 # lokalne binarki i modele whisper.cpp Vulkan (pobierane przez skrypty/pobierz_whisper_vulkan.py)
 narzedzia/whisper-vulkan/
+
+# lokalny serwer RTSP dla trybu na zywo (pobierany przez skrypty/pobierz_mediamtx.py)
+narzedzia/mediamtx/

@@ -7,8 +7,15 @@
 // odbiornik startuje pierwszy, wiec zadna klatka z poczatku strumienia nie ginie
 // jak przetwarzanie nie nadaza, nie gubimy klatek: czekamy na wolne miejsce, a TCP wstrzymuje nadajnik
 //
+// zatrzymanie: --stop NAZWA = nazwane zdarzenie Windows (tworzy je aplikacja); jak sie zapali, konczymy ffmpeg,
+// a dalej idzie zwykle zakonczenie (KONIEC_ZRODLA z flaga FLAGA_ZATRZYMANO), wiec wynik jest kompletny
+// zewnetrzny strumien (--rtsp-url), ktory przestal nadawac po co najmniej jednej klatce, to tez zwykly koniec
+// (z flaga FLAGA_ZRODLO_PRZERWANE), a nie blad: to, co juz przyszlo, zostaje ocenzurowane i zapisane
+//
 // producent.exe --id ID --film plik.mp4 [--dzwiek plik.mp3] --szerokosc W --wysokosc H --fps F
-//               --audio 0/1 --port P [--dlugosc sekundy] [--dekodowanie cpu|d3d11va|cuda]
+//               --audio 0/1 --port P [--dlugosc sekundy] [--dekodowanie cpu|d3d11va|cuda] [--stop NAZWA]
+// producent.exe --id ID --rtsp-url URL ... (zamiast --film)
+// --tempo-rzeczywiste 1: plik nadajemy z szybkoscia odtwarzania (-re), np. plik z magazynu jako strumien na zywo
 
 #include "protokol.h"
 
@@ -25,6 +32,25 @@ static HANDLE g_rura_dzwieku = INVALID_HANDLE_VALUE;
 static uint64_t g_kawalki = 0;
 static uint8_t g_bufor_dzwieku[ROZMIAR_DZWIEKU];
 static uint32_t g_w_buforze = 0;
+
+// ile sekund strumien RTSP moze nic nie przysylac, zanim uznamy, ze przestal nadawac
+#define LIMIT_ZRODLA_S 5
+
+// zatrzymanie (--stop): watek czeka na zdarzenie i konczy procesy ffmpeg
+static HANDLE g_stop = NULL;
+static volatile LONG g_zatrzymany = 0;
+static PROCESS_INFORMATION g_odbiornik;
+static PROCESS_INFORMATION g_nadajnik;
+
+static DWORD WINAPI watek_stopu(LPVOID nic) {
+    (void)nic;
+    if (WaitForSingleObject(g_stop, INFINITE) != WAIT_OBJECT_0) return 0;
+    InterlockedExchange(&g_zatrzymany, 1);
+    // najpierw nadajnik (plik), potem odbiornik: glowna petla dostaje koniec rury i konczy normalnie
+    if (g_nadajnik.hProcess) TerminateProcess(g_nadajnik.hProcess, 0);
+    if (g_odbiornik.hProcess) TerminateProcess(g_odbiornik.hProcess, 0);
+    return 0;
+}
 
 static void wyslij_wiadomosc(const Wiadomosc *w) {
     EnterCriticalSection(&g_blokada_rury);
@@ -149,6 +175,12 @@ int main(int argc, char **argv) {
     if (obrot == 90) filtr_obrotu = "transpose=clock,";
     else if (obrot == 180) filtr_obrotu = "hflip,vflip,";
     else if (obrot == 270) filtr_obrotu = "transpose=cclock,";
+    const char *nazwa_stopu = argument(argc, argv, "--stop", NULL);
+    // tempo rzeczywiste (plik nadawany na zywo): -re w ODBIORNIKU, nie w nadajniku
+    // filmy z telefonu maja obraz i dzwiek przeplecione blokami po ok. 1 s (47 pakietow dzwieku, potem 30 klatek);
+    // -re w nadajniku na takim pliku czytal tylko ok. 0,6 tempa (film 4K z telefonu: ok. 18 zamiast 30 kl/s,
+    // dzwiek na zywo opozniony coraz bardziej), a odbiornik dostaje juz rowno przeplecione RTP
+    const char *opcja_tempa = atoi(argument(argc, argv, "--tempo-rzeczywiste", "0")) ? " -re" : "";
     if ((!film && !rtsp_url) || szer <= 0 || wys <= 0 || (uint32_t)(szer * wys * 3 / 2) > ROZMIAR_OBRAZU) {
         fprintf(stderr, "[producent] zle argumenty\n");
         return 1;
@@ -164,6 +196,13 @@ int main(int argc, char **argv) {
     g_rura = polacz_z_brokerem(rura);
     if (g_rura == INVALID_HANDLE_VALUE) return 1;
     InitializeCriticalSection(&g_blokada_rury);
+    if (nazwa_stopu) {
+        g_stop = OpenEventA(SYNCHRONIZE, FALSE, nazwa_stopu);
+        if (!g_stop) {
+            zglos_blad("nie udalo sie otworzyc zdarzenia zatrzymania");
+            return 1;
+        }
+    }
 
     Wiadomosc w = {0};
     w.rodzaj = WIAD_REJESTRACJA;
@@ -198,17 +237,20 @@ int main(int argc, char **argv) {
     char polecenie[4096];
     int n;
     if (rtsp_url) {
-        n = snprintf(polecenie, sizeof(polecenie), "ffmpeg -hide_banner -loglevel error%s -rtsp_transport tcp",
-                     opcja_dekodowania);
+        // -timeout: strumien, ktory nic nie przysyla przez LIMIT_ZRODLA_S, konczy odbiornik
+        // (inaczej broker czekalby do swojego limitu ciszy, 2 min)
+        n = snprintf(polecenie, sizeof(polecenie),
+                     "ffmpeg -hide_banner -loglevel error%s -rtsp_transport tcp -timeout %d",
+                     opcja_dekodowania, LIMIT_ZRODLA_S * 1000000);
         if (dlugosc) n += snprintf(polecenie + n, sizeof(polecenie) - n, " -t %s", dlugosc);
         n += snprintf(polecenie + n, sizeof(polecenie) - n,
                       " -i \"%s\" -map 0:v:0 -vf scale=%d:%d -r %s -pix_fmt yuv420p -f rawvideo pipe:1",
                       rtsp_url, szer, wys, fps);
     } else {
         n = snprintf(polecenie, sizeof(polecenie),
-                     "ffmpeg -hide_banner -loglevel error%s -rtsp_flags listen -i rtsp://127.0.0.1:%d/film "
+                     "ffmpeg -hide_banner -loglevel error%s%s -rtsp_flags listen -i rtsp://127.0.0.1:%d/film "
                      "-map 0:v:0 -vf %sscale=%d:%d -r %s -pix_fmt yuv420p -f rawvideo pipe:1",
-                     opcja_dekodowania, port, filtr_obrotu, szer, wys, fps);
+                     opcja_dekodowania, opcja_tempa, port, filtr_obrotu, szer, wys, fps);
     }
     if (z_dzwiekiem) {
         snprintf(polecenie + n, sizeof(polecenie) - n, " -map 0:a:0 -vn -ac 1 -ar 16000 -f s16le -y \"%s\"",
@@ -266,6 +308,11 @@ int main(int argc, char **argv) {
         }
     }
 
+    // zatrzymanie dziala od teraz (oba procesy ffmpeg juz sa)
+    g_odbiornik = odbiornik;
+    g_nadajnik = nadajnik;
+    if (g_stop) CloseHandle(CreateThread(NULL, 0, watek_stopu, NULL, 0, NULL));
+
     // --- klatki ze strumienia do pamieci ---
     LARGE_INTEGER czestotliwosc;
     QueryPerformanceFrequency(&czestotliwosc);
@@ -285,6 +332,7 @@ int main(int argc, char **argv) {
         nag->wysokosc = (uint32_t)wys;
         nag->dlugosc_obrazu = bajty_klatki;
         nag->dlugosc_dzwieku = 0;
+        nag->czas_wejscia_us = teraz_us();
         InterlockedExchange(&nag->stan, MIEJSCE_GOTOWE);
         QueryPerformanceCounter(&t1);
 
@@ -305,17 +353,29 @@ int main(int argc, char **argv) {
         WaitForSingleObject(watek, INFINITE);
         CloseHandle(watek);
     }
-    if (kod_odbiornika != 0 || kod_nadajnika != 0 || klatki == 0) {
+    bool zatrzymany = InterlockedCompareExchange(&g_zatrzymany, 0, 0) != 0;
+    // zewnetrzny strumien, ktory skonczyl sie sam po co najmniej jednej klatce: koniec zrodla, nie blad
+    // (zamkniete polaczenie ffmpeg konczy kodem 0, zawieszone po -timeout kodem bledu; bez --dlugosc
+    // strumien nie ma wlasnego konca, wiec kazdy koniec bez zatrzymania znaczy, ze zrodlo przestalo nadawac)
+    bool przerwane = !zatrzymany && rtsp_url && klatki > 0 && (kod_odbiornika != 0 || !dlugosc);
+    if (klatki == 0) {
+        zglos_blad(zatrzymany ? "zatrzymano przed pierwsza klatka" : "strumien RTSP nie przyslal zadnej klatki");
+        return 1;
+    }
+    if (!zatrzymany && !przerwane && (kod_odbiornika != 0 || kod_nadajnika != 0)) {
         char opis[160];
         snprintf(opis, sizeof(opis), "strumien RTSP sie nie udal (odbiornik %lu, nadajnik %lu, klatki %llu)",
                  kod_odbiornika, kod_nadajnika, (unsigned long long)klatki);
         zglos_blad(opis);
         return 1;
     }
+    if (przerwane) fprintf(stderr, "[producent] strumien RTSP przestal nadawac po %llu klatkach\n",
+                           (unsigned long long)klatki);
 
     Wiadomosc koniec = {0};
     koniec.rodzaj = WIAD_KONIEC_ZRODLA;
     koniec.rola = ROLA_PRODUCENT;
+    koniec.flagi = (zatrzymany ? FLAGA_ZATRZYMANO : 0) | (przerwane ? FLAGA_ZRODLO_PRZERWANE : 0);
     koniec.dodatkowe1 = (uint32_t)klatki;
     koniec.dodatkowe2 = (uint32_t)g_kawalki;
     wyslij_wiadomosc(&koniec);

@@ -61,6 +61,9 @@
 // flagi wiadomosci
 #define FLAGA_DZWIEK 1         // w miejscu jest tylko kawalek dzwieku (nie klatka)
 #define FLAGA_CALA_KLATKA 2    // za duzo ramek: zamazujemy cala klatke (lepiej za duzo niz za malo)
+// flagi WIAD_KONIEC_ZRODLA
+#define FLAGA_ZRODLO_PRZERWANE 4  // strumien RTSP przestal nadawac (po co najmniej jednej klatce)
+#define FLAGA_ZATRZYMANO 8        // uzytkownik zatrzymal strumien (zdarzenie --stop)
 
 // prostokat do zamazania i wielkosc kratki pikselizacji (w pikselach)
 typedef struct {
@@ -95,7 +98,18 @@ typedef struct {
     uint32_t wysokosc;
     uint32_t dlugosc_obrazu;
     uint32_t dlugosc_dzwieku;
+    uint64_t czas_wejscia_us;  // kiedy producent odebral klatke (teraz_us), do pomiaru opoznienia
 } NaglowekMiejsca;
+
+// zegar wspolny dla wszystkich procesow (QueryPerformanceCounter jest jeden na caly system), w mikrosekundach
+static inline uint64_t teraz_us(void) {
+    static LARGE_INTEGER czestotliwosc;
+    if (czestotliwosc.QuadPart == 0) QueryPerformanceFrequency(&czestotliwosc);
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return (uint64_t)(t.QuadPart / czestotliwosc.QuadPart) * 1000000ull +
+           (uint64_t)(t.QuadPart % czestotliwosc.QuadPart) * 1000000ull / (uint64_t)czestotliwosc.QuadPart;
+}
 
 // poczatek miejsca nr i w pamieci
 static inline uint8_t *miejsce(uint8_t *pamiec, uint32_t i) {

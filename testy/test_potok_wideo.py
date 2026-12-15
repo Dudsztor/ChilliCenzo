@@ -183,6 +183,39 @@ def test_kopia_do_tekstu():
     assert gotowe[0][2] == [[20, 20, 120, 60]]
 
 
+# tryb na zywo: wykrywanie nie nadaza (tu stoi, az wszystkie klatki wejda), wiec kolejne wykrycia
+# pomijamy i bierzemy ramki z poprzedniego; zadna klatka nie zostaje bez ramki napisu
+# zwykly tryb (plik) czeka na kazde wykrywanie
+@pytest.mark.parametrize("na_zywo", [True, False])
+def test_tekst_w_tle_na_zywo_nie_czeka(na_zywo):
+    import threading
+    puszczone = threading.Event()
+    wykrycia = []
+
+    class Wolny(AtrapaTekstu):
+        def znajdz(self, klatka):
+            puszczone.wait(10)
+            wykrycia.append(1)
+            return [[[10, 10], [60, 10], [60, 30], [10, 30]]]
+
+    w_tle = tekst.TekstWTle(Wolny(), na_zywo=na_zywo)
+    ile = tekst.MAKS_KOLEJKA - 1  # mniej niz kolejka, wiec dodaj() nie blokuje
+    klatka = np.zeros((40, 80, 3), np.uint8)
+    gotowe = []
+    for nr in range(ile):
+        gotowe += w_tle.dodaj(nr, klatka, klatka)
+    puszczone.set()
+    gotowe += w_tle.zakoncz()
+    wszystkie = len(range(0, ile, tekst.CO_ILE_KLATEK))
+    if na_zywo:
+        assert w_tle.pominiete_wykrycia == wszystkie - tekst.MAKS_ZALEGLYCH_WYKRYC
+        assert len(wykrycia) == tekst.MAKS_ZALEGLYCH_WYKRYC
+    else:
+        assert w_tle.pominiete_wykrycia == 0 and len(wykrycia) == wszystkie
+    assert [nr for nr, _, _ in gotowe] == list(range(ile))
+    assert all(ramki == [[10, 10, 60, 30]] for _, _, ramki in gotowe)
+
+
 # blad w watku tekstu nie ginie, tylko wychodzi przy oddawaniu klatek
 def test_tekst_w_tle_blad():
     class Zepsuty(AtrapaTekstu):
