@@ -29,6 +29,13 @@ STATUS_ZAKONCZONY = "ZAKONCZONY"
 # ile najwyzej zdjec (albo wektorow cech) moze miec reporter
 MAKS_ZDJEC_REPORTERA = 15
 
+# najdluzszy film, jaki mozna wgrac (sekundy); strumieni na zywo to nie dotyczy
+MAKS_DLUGOSC_FILMU_S = 30 * 60
+# kontenery zaokraglaja dlugosc, wiec film nagrany "na rowne 30:00" bywa o ulamek sekundy dluzszy
+TOLERANCJA_DLUGOSCI_S = 0.5
+# opis limitu dla uzytkownika (przy wgrywaniu i w komunikacie bledu)
+OPIS_LIMITU_DLUGOSCI = f"maks. {MAKS_DLUGOSC_FILMU_S // 60} minut"
+
 # co wykrywamy na obrazie
 KLASA_TWARZ = "twarz"
 KLASA_TABLICA = "tablica"
@@ -159,6 +166,18 @@ class BladLogowania(Exception):
 # uzytkownik nie ma prawa czegos zrobic (np. obejrzec oryginalu)
 class BrakUprawnien(Exception):
     pass
+
+
+# login i haslo (i kod, jesli 2FA jest juz ustawione) sa dobre, ale zanim konto wejdzie do programu,
+# trzeba zmienic haslo tymczasowe albo sparowac aplikacje 2FA (nowe konto, reset przez admina)
+# bilet = jednorazowy numer do dokonczenia konfiguracji (Uwierzytelnianie.dokoncz_konfiguracje)
+class WymaganaKonfiguracja(Exception):
+    def __init__(self, bilet, login, zmiana_hasla, ustaw_2fa):
+        super().__init__("Dokończ konfigurację konta.")
+        self.bilet = bilet
+        self.login = login
+        self.zmiana_hasla = zmiana_hasla
+        self.ustaw_2fa = ustaw_2fa
 
 
 # ---------- interfejsy ----------

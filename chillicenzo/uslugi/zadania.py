@@ -1,6 +1,7 @@
 # menedzer zadan: tworzenie zadania i przeprowadzenie go przez statusy
 # OCZEKUJE -> PRZETWARZANIE -> DO_AKCEPTACJI (diagram sekwencji w DIW, kroki 2-18)
 
+import contextlib
 import logging
 import threading
 import time
@@ -12,7 +13,7 @@ from urllib.parse import urlsplit
 
 from chillicenzo.dane import magazyn
 from chillicenzo.kontrakty import (
-    ROLA_ADMIN, STATUS_DO_AKCEPTACJI, STATUS_NA_ZYWO, STATUS_OCZEKUJE, STATUS_ODRZUCONY, STATUS_PRZETWARZANIE,
+    ROLA_ADMIN, STATUS_DO_AKCEPTACJI, STATUS_NA_ZYWO, STATUS_OCZEKUJE, STATUS_ODRZUCONY,
     STATUS_ZAAKCEPTOWANY, STATUS_ZAKONCZONY, TYP_STRUMIEN, BrakUprawnien,
 )
 from chillicenzo.logi import ukryj_haslo
@@ -33,7 +34,8 @@ def utworz_zadanie(sciezka, ustawienia, folder=magazyn.FOLDER_MAGAZYNU, sciezka_
 
 # zadanie z filmu, ktory juz jest w magazynie: zapisujemy nowe ustawienia i osobny dzwiek
 def ustaw_zadanie(film, ustawienia, folder=magazyn.FOLDER_MAGAZYNU, sciezka_mp3=None):
-    if film.get("oryginal_usuniety"):
+    # slownik z okna mogl sie zestarzec (retencja w miedzyczasie), wiec sprawdzamy aktualny wpis
+    if film.get("oryginal_usuniety") or magazyn.wez_film(film["plik"], folder).get("oryginal_usuniety"):
         raise magazyn.BladMagazynu("Oryginał tego filmu został już usunięty (retencja).")
     magazyn.ustaw_dzwiek(film["plik"], sciezka_mp3, folder)
     return magazyn.zmien_film(film["plik"], folder, ustawienia=asdict(ustawienia))
@@ -56,10 +58,10 @@ def przetworz_zadanie(film, ustawienia, postep=None, folder=magazyn.FOLDER_MAGAZ
     folder = Path(folder)
     plik = film["plik"]
 
-    # przy ponownym przetwarzaniu (np. po odrzuceniu) stary wynik juz nie jest potrzebny
-    if film.get("wynik"):
-        (folder / film["wynik"]).unlink(missing_ok=True)
-    magazyn.zmien_film(plik, folder, status=STATUS_PRZETWARZANIE, blad="", wynik="")
+    # sprawdzenie oryginalu i status PRZETWARZANIE w jednym kroku (retencja nie rusza przetwarzanych filmow);
+    # jak oryginal zdazyla usunac retencja, czytelny blad, a status filmu sie nie zmienia
+    # przy ponownym przetwarzaniu (np. po odrzuceniu) usuwa tez stary wynik
+    film = magazyn.rozpocznij_przetwarzanie(plik, folder)
     start = time.time()
     nazwa_wyniku = uuid.uuid4().hex + "." + ustawienia.format_wyjscia
     # wynik powstaje najpierw jawnie w folderze tymczasowym, potem go szyfrujemy do magazynu
@@ -256,18 +258,22 @@ def _nadawaj(ustawienia, zrodlo, uzytkownik, rozpoczeto, stan, zatrzymaj, folder
     zmiany = {}
     try:
         kopia_filmu = kopia_dzwieku = None
-        if zrodlo.film is not None:
-            kopia_filmu = magazyn.odszyfruj_kopie(zrodlo.film["plik"], folder)
-            kopie.append(kopia_filmu)
-            if zrodlo.film.get("dzwiek"):
-                kopia_dzwieku = magazyn.odszyfruj_kopie(zrodlo.film["dzwiek"], folder)
-                kopie.append(kopia_dzwieku)
-        zdjecia = kopie_zdjec_reportera(ustawienia, folder, kopie)
-        statystyki = przetworz_film(
-            kopia_filmu, jawny_wynik, ustawienia, zdjecia, None, kopia_dzwieku,
-            rtsp_url=zrodlo.zrodlo_rtsp.strip() if zrodlo.zrodlo_rtsp else None,
-            wyjscie_rtsp=serwer.adres_publikacji(id_strumienia), stan=stan, zatrzymaj=zatrzymaj,
-        )
+        with contextlib.ExitStack() as ochrona:
+            if zrodlo.film is not None:
+                # strumien nie zmienia statusu filmu, wiec oryginal (i MP3) chronimy przed retencja osobno,
+                # az strumien sie skonczy; tu tez wychodzi, jesli retencja zdazyla go juz usunac
+                film = ochrona.enter_context(magazyn.chron_przed_retencja(zrodlo.film["plik"], folder))
+                kopia_filmu = magazyn.odszyfruj_kopie(film["plik"], folder)
+                kopie.append(kopia_filmu)
+                if film.get("dzwiek"):
+                    kopia_dzwieku = magazyn.odszyfruj_kopie(film["dzwiek"], folder)
+                    kopie.append(kopia_dzwieku)
+            zdjecia = kopie_zdjec_reportera(ustawienia, folder, kopie)
+            statystyki = przetworz_film(
+                kopia_filmu, jawny_wynik, ustawienia, zdjecia, None, kopia_dzwieku,
+                rtsp_url=zrodlo.zrodlo_rtsp.strip() if zrodlo.zrodlo_rtsp else None,
+                wyjscie_rtsp=serwer.adres_publikacji(id_strumienia), stan=stan, zatrzymaj=zatrzymaj,
+            )
         magazyn.zaszyfruj_wynik(jawny_wynik, nazwa_wyniku, folder)
         zmiany = {
             "wynik": nazwa_wyniku,

@@ -4,6 +4,7 @@
 # i usuwamy je zaraz potem (a na starcie programu czyscimy caly folder)
 # UWAGA: lista jest na razie w pliku json, w Etapie 1 zamieniamy ja na baze SQLite
 
+import contextlib
 import json
 import logging
 import os
@@ -14,13 +15,16 @@ from datetime import datetime
 from pathlib import Path
 
 from chillicenzo.dane import szyfrowanie
-from chillicenzo.kontrakty import STATUS_NA_ZYWO, STATUS_OCZEKUJE, STATUS_PRZETWARZANIE, STATUS_ZAKONCZONY
+from chillicenzo.kontrakty import (
+    MAKS_DLUGOSC_FILMU_S, OPIS_LIMITU_DLUGOSCI, STATUS_NA_ZYWO, STATUS_OCZEKUJE, STATUS_PRZETWARZANIE,
+    STATUS_ZAKONCZONY, TOLERANCJA_DLUGOSCI_S,
+)
 from chillicenzo.potoki.ffmpeg import BladFilmu, ma_dzwiek, odczytaj_film
 
 # wymagania z DIW
 DOZWOLONE_ROZSZERZENIA = [".mp4", ".mov"]
 DOZWOLONE_KODEKI = {"h264": "H.264", "hevc": "H.265"}  # nazwa z ffprobe -> ladna nazwa
-MAKS_DLUGOSC_SEKUNDY = 1800
+MAKS_DLUGOSC_SEKUNDY = MAKS_DLUGOSC_FILMU_S  # 30 minut (stala w kontrakty.py)
 
 # osobny dzwiek do filmu
 ROZSZERZENIA_DZWIEKU = [".mp3"]
@@ -45,6 +49,12 @@ ROZSZERZENIA_PLIKOW = [".mp4", ".mkv", ".mov", ".avi", ".webm", ".mp3", ".m4a"]
 # RLock, bo jedna funkcja z blokada wola druga (np. wgraj_film -> zapisz_liste)
 blokada = threading.RLock()
 
+# pliki oryginalow uzywane teraz poza zwyklym przetwarzaniem (np. film nadawany jako strumien na zywo, ktory
+# nie zmienia statusu filmu): retencja ich nie usuwa, dopoki ktos ich uzywa (nazwa pliku -> ile razy)
+w_uzyciu = {}
+# pliki, ktorych retencja nie mogla usunac (np. otwarte w innym watku): zglaszamy w logu tylko raz
+zgloszone_bledy_retencji = set()
+
 log = logging.getLogger(__name__)
 
 
@@ -67,9 +77,12 @@ def sprawdz_film(sciezka):
     if info["kodek"] not in DOZWOLONE_KODEKI:
         raise BladFilmu("Dozwolone są tylko kodeki H.264 i H.265.")
 
-    # sprawdzamy dlugosc
-    if info["dlugosc"] > MAKS_DLUGOSC_SEKUNDY:
-        raise BladFilmu("Film jest dłuższy niż 30 minut.")
+    # sprawdzamy dlugosc (z tolerancja na zaokraglenie w kontenerze)
+    # spreparowane metadane (krotszy film "na papierze") nic nie dadza: potok i tak przycina wynik do limitu
+    if info["dlugosc"] > MAKS_DLUGOSC_SEKUNDY + TOLERANCJA_DLUGOSCI_S:
+        minuty, sekundy = divmod(round(info["dlugosc"]), 60)
+        raise BladFilmu(f"Film jest dłuższy niż 30 minut ({minuty}:{sekundy:02d}). "
+                        f"Można wgrać film o długości {OPIS_LIMITU_DLUGOSCI}.")
 
     return info
 
@@ -217,6 +230,54 @@ def usun_film(nazwa_pliku, folder=FOLDER_MAGAZYNU):
             raise BladMagazynu(f"Nie udało się usunąć pliku: {blad}")
 
         zapisz_liste(filmy, folder)
+
+
+# aktualny wpis filmu z listy (slownik, ktory trzyma okno, mogl sie w miedzyczasie zmienic, np. przez retencje)
+def wez_film(nazwa_pliku, folder=FOLDER_MAGAZYNU):
+    for film in wczytaj_liste(folder):
+        if film["plik"] == nazwa_pliku:
+            return film
+    raise BladMagazynu("Nie ma takiego filmu na liście (mógł zostać usunięty).")
+
+
+# blad, kiedy oryginalu juz nie ma (retencja)
+def sprawdz_oryginal(film, folder=FOLDER_MAGAZYNU):
+    if film.get("oryginal_usuniety") or not (Path(folder) / film["plik"]).exists():
+        raise BladMagazynu("Oryginał tego filmu został już usunięty (retencja). Nie można go przetworzyć.")
+
+
+# poczatek przetwarzania: sprawdzenie oryginalu i zmiana statusu w jednym kroku pod blokada,
+# zeby retencja nie usunela oryginalu miedzy sprawdzeniem a ustawieniem PRZETWARZANIE
+# (filmu w PRZETWARZANIE retencja nie rusza); stary wynik (po odrzuceniu) usuwamy dopiero tutaj
+# zwraca aktualny wpis filmu
+def rozpocznij_przetwarzanie(nazwa_pliku, folder=FOLDER_MAGAZYNU):
+    folder = Path(folder)
+    with blokada:
+        film = wez_film(nazwa_pliku, folder)
+        sprawdz_oryginal(film, folder)
+        if film.get("wynik"):
+            (folder / film["wynik"]).unlink(missing_ok=True)
+        return zmien_film(nazwa_pliku, folder, status=STATUS_PRZETWARZANIE, blad="", wynik="")
+
+
+# ochrona oryginalu przed retencja na czas uzycia, ktore nie zmienia statusu filmu (strumien na zywo z filmu)
+# with chron_przed_retencja(plik) as film: ... (film = aktualny wpis; jak oryginalu juz nie ma - BladMagazynu)
+@contextlib.contextmanager
+def chron_przed_retencja(nazwa_pliku, folder=FOLDER_MAGAZYNU):
+    with blokada:
+        film = wez_film(nazwa_pliku, folder)
+        sprawdz_oryginal(film, folder)
+        pliki = [film["plik"]] + ([film["dzwiek"]] if film.get("dzwiek") else [])
+        for plik in pliki:
+            w_uzyciu[plik] = w_uzyciu.get(plik, 0) + 1
+    try:
+        yield film
+    finally:
+        with blokada:
+            for plik in pliki:
+                w_uzyciu[plik] -= 1
+                if w_uzyciu[plik] <= 0:
+                    del w_uzyciu[plik]
 
 
 # zmiana danych filmu na liscie, np. statusu: zmien_film(plik, status="PRZETWARZANIE")
@@ -418,9 +479,30 @@ def czas_dodania(film):
         return time.time()
 
 
+# usuniecie jednego pliku przez retencje; False = nie dalo sie (sprobujemy przy nastepnym sprawdzeniu)
+# na Windows plik otwarty w innym watku (np. wlasnie odszyfrowywany do podgladu) nie da sie usunac:
+# to normalne i przejsciowe, wiec w logu tylko jedno ostrzezenie na plik, a nie blad co 5 s
+def _usun_plik_retencji(sciezka):
+    try:
+        sciezka.unlink(missing_ok=True)
+    except PermissionError:
+        if sciezka.name not in zgloszone_bledy_retencji:
+            zgloszone_bledy_retencji.add(sciezka.name)
+            log.warning("Retencja: plik %s jest teraz otwarty, usuniemy go przy nastepnym sprawdzeniu", sciezka.name)
+        return False
+    except OSError:
+        if sciezka.name not in zgloszone_bledy_retencji:
+            zgloszone_bledy_retencji.add(sciezka.name)
+            log.exception("Retencja: nie udalo sie usunac %s, sprobujemy jeszcze raz", sciezka.name)
+        return False
+    zgloszone_bledy_retencji.discard(sciezka.name)
+    return True
+
+
 # usuniecie oryginalow (i osobnego dzwieku) starszych niz czas retencji
 # wynik przetwarzania zostaje, a film dostaje znacznik "oryginal_usuniety"
-# filmu, ktory sie wlasnie przetwarza, nie ruszamy (usuniemy go przy nastepnym sprawdzeniu)
+# filmu, ktory sie wlasnie przetwarza albo jest nadawany na zywo (w_uzyciu), nie ruszamy
+# (usuniemy go przy nastepnym sprawdzeniu po zakonczeniu)
 # zwraca ile oryginalow usunieto
 def usun_stare(folder=FOLDER_MAGAZYNU, teraz=None):
     folder = Path(folder)
@@ -433,23 +515,28 @@ def usun_stare(folder=FOLDER_MAGAZYNU, teraz=None):
 
     with blokada:
         filmy = wczytaj_liste(folder)
+        zmienione = False
         for film in filmy:
-            if film.get("oryginal_usuniety") or film.get("status") == STATUS_PRZETWARZANIE:
+            if film.get("status") == STATUS_PRZETWARZANIE or film["plik"] in w_uzyciu:
+                continue
+            if film.get("oryginal_usuniety"):
+                # osobny MP3 dodany juz po usunieciu oryginalu (ustawienie zadania w trakcie retencji)
+                if film.get("dzwiek") and film["dzwiek"] not in w_uzyciu                         and _usun_plik_retencji(folder / film["dzwiek"]):
+                    film["dzwiek"] = ""
+                    zmienione = True
                 continue
             if teraz - czas_dodania(film) < retencja:
                 continue
-            try:
-                (folder / film["plik"]).unlink(missing_ok=True)
-                if film.get("dzwiek"):
-                    (folder / film["dzwiek"]).unlink(missing_ok=True)
-            except OSError:
-                log.exception("Retencja: nie udalo sie usunac %s", film["plik"])
+            if not _usun_plik_retencji(folder / film["plik"]):
                 continue
+            # oryginalu juz nie ma, wiec film jest "usuniety" nawet jak MP3 trzeba jeszcze dokasowac
             film["oryginal_usuniety"] = True
-            film["dzwiek"] = ""
+            if film.get("dzwiek") and _usun_plik_retencji(folder / film["dzwiek"]):
+                film["dzwiek"] = ""
             usuniete += 1
+            zmienione = True
             log.info("Retencja: usunieto oryginal %s", film["plik"])
-        if usuniete:
+        if zmienione:
             zapisz_liste(filmy, folder)
     return usuniete
 
